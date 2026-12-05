@@ -32,19 +32,23 @@ class CapabilityRegistry(private val context: Context) {
             GeminiSecureGateway.isBackendProxyOperational()
         val hasComposioKey = ComposioManager.getInstance(appContext).isConfigured()
 
-        val evaluated = definitions.map { def ->
-            evaluateCapability(
-                def = def,
-                isOnline = isOnline,
-                isCloudEnabled = isCloudEnabled,
-                hasGeminiKey = hasGeminiKey,
-                hasComposioKey = hasComposioKey
-            )
-        }
+        val evaluated = definitions
+            .distinctBy { it.id }
+            .map { def ->
+                evaluateCapability(
+                    def = def,
+                    isOnline = isOnline,
+                    isCloudEnabled = isCloudEnabled,
+                    hasGeminiKey = hasGeminiKey,
+                    hasComposioKey = hasComposioKey
+                )
+            }
+        val summary = CapabilityStatusAggregator.aggregate(evaluated)
 
         return SelfAwarenessReport(
             evaluatedAtMs = System.currentTimeMillis(),
             capabilities = evaluated,
+            summary = summary,
             isInternetAvailable = isOnline,
             isGeminiApiKeyConfigured = hasGeminiKey,
             isCloudInferenceEnabled = isCloudEnabled,

@@ -1341,7 +1341,7 @@ class RafelConversationManager private constructor(private val appContext: Conte
         recentHistory: List<UnifiedMessage>
     ): String {
         val awareness = com.example.capability.SelfAwarenessEngine.getInstance(appContext)
-        awareness.refresh()
+        val snapshot = awareness.refresh()
         val manager = aiModelManager
         val effectiveKey = apiKey.ifBlank { manager.resolveEffectiveApiKey() }
         val proxyOperational = com.example.ai.security.GeminiSecureGateway.isBackendProxyOperational()
@@ -1349,8 +1349,12 @@ class RafelConversationManager private constructor(private val appContext: Conte
             manager.healthMonitor.isOnline.value &&
             manager.cloudInferenceEnabled.value
 
-        if (canUseCloud) {
-            val groundedContext = buildActiveRulesAndPreferencesPrompt(query, forceFullCapabilityContext = true)
+        val cloudReply = if (canUseCloud) {
+            val groundedContext = buildActiveRulesAndPreferencesPrompt(
+                userQuery = query,
+                forceFullCapabilityContext = true,
+                reportSnapshot = snapshot
+            )
             val res = withContext(Dispatchers.IO) {
                 withTimeoutOrNull(25000L) {
                     resolveTextClient().generateResponse(
@@ -1363,17 +1367,21 @@ class RafelConversationManager private constructor(private val appContext: Conte
                     )
                 }
             }
-            val cloudReply = res?.getOrNull()?.trim()
-            if (!cloudReply.isNullOrBlank()) {
-                return cloudReply
-            }
+            res?.getOrNull()?.trim()
+        } else {
+            null
         }
-        return awareness.answerCapabilityQuery(query)
+        return awareness.formatAuthoritativeAiCapabilityResponse(
+            query = query,
+            cloudReply = cloudReply,
+            reportSnapshot = snapshot
+        )
     }
 
     private fun buildActiveRulesAndPreferencesPrompt(
         userQuery: String = "",
-        forceFullCapabilityContext: Boolean = false
+        forceFullCapabilityContext: Boolean = false,
+        reportSnapshot: com.example.capability.SelfAwarenessReport? = null
     ): String {
         val rulesPrompt = com.example.memory.UserRuleManager.getInstance(appContext).formatActiveRulesPrompt()
         val userName = VoiceConfig.getUserName(appContext)
@@ -1392,7 +1400,7 @@ class RafelConversationManager private constructor(private val appContext: Conte
                 append("\n").append(rulesPrompt)
             }
             if (shouldIncludeCapabilityContext) {
-                append("\n\n").append(awareness.buildCapabilityContextForAi(userQuery))
+                append("\n\n").append(awareness.buildCapabilityContextForAi(userQuery, reportSnapshot))
             }
         }
     }

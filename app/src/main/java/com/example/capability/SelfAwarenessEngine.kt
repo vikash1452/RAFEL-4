@@ -76,11 +76,17 @@ class SelfAwarenessEngine private constructor(context: Context) {
         }
     }
 
+    @Synchronized
     fun refresh(): SelfAwarenessReport {
         val updated = registry.evaluateAll()
         _report.value = updated
         return updated
     }
+
+    fun getCurrentReport(): SelfAwarenessReport = _report.value
+
+    fun aggregateStatuses(capabilities: List<EvaluatedCapability>): CapabilityStatusSummary =
+        CapabilityStatusAggregator.aggregate(capabilities)
 
     fun getCapabilityStatus(id: String): EvaluatedCapability? =
         refresh().findById(id)
@@ -99,14 +105,16 @@ class SelfAwarenessEngine private constructor(context: Context) {
 
     /**
      * Dynamically constructs an honest, live-state answer from [SelfAwarenessReport].
-     * Never uses hardcoded feature claims — every capability status is read directly from live evaluation.
+     * Uses the exact same evaluated snapshot and [CapabilityStatusSummary] as CapabilityCenterScreen.
      */
-    fun answerCapabilityQuery(query: String): String {
-        val liveReport = refresh()
+    fun answerCapabilityQuery(
+        query: String,
+        reportSnapshot: SelfAwarenessReport? = null
+    ): String {
+        val liveReport = reportSnapshot ?: refresh()
         val hindiStyle = isHindiOrHinglish(query)
         val targeted = matchCapabilitiesInQuery(query, liveReport)
 
-        // If the user asked about specific capabilities (e.g. WhatsApp or Camera), answer with exact live status
         val broadOverviewRequested = isBroadCapabilityOverviewQuery(query)
         if (targeted.isNotEmpty() && !broadOverviewRequested) {
             return formatTargetedAnswer(targeted, liveReport, hindiStyle)
@@ -116,14 +124,89 @@ class SelfAwarenessEngine private constructor(context: Context) {
     }
 
     /**
-     * Compact, grounded inventory injected into Gemini REST & Gemini Live prompts so the AI Brain
-     * knows exact live capability statuses without hallucinating disabled or unimplemented tools.
+     * Ensures AI capability responses always report the exact same 7 status counts and
+     * capability list shown in CapabilityCenterScreen without LLM miscounting or combining statuses.
      */
-    fun buildCapabilityContextForAi(query: String? = null): String {
-        val liveReport = refresh()
+    fun formatAuthoritativeAiCapabilityResponse(
+        query: String,
+        cloudReply: String?,
+        reportSnapshot: SelfAwarenessReport
+    ): String {
+        val hindiStyle = isHindiOrHinglish(query)
+        val targeted = matchCapabilitiesInQuery(query, reportSnapshot)
+        val broadOverviewRequested = isBroadCapabilityOverviewQuery(query)
+
+        if (targeted.isNotEmpty() && !broadOverviewRequested) {
+            val cleanCloud = cloudReply?.trim().orEmpty()
+            if (cleanCloud.isNotBlank() && isTargetedCloudReplyConsistent(cleanCloud, targeted, reportSnapshot.summary)) {
+                return cleanCloud
+            }
+            return formatTargetedAnswer(targeted, reportSnapshot, hindiStyle)
+        }
+
+        val overview = formatOverviewAnswer(reportSnapshot, hindiStyle)
+        val cleanCloud = cloudReply?.trim().orEmpty()
+        if (cleanCloud.isNotBlank() && !Regex("\\d+").containsMatchIn(cleanCloud)) {
+            val leadSentence = cleanCloud.lineSequence()
+                .firstOrNull { it.isNotBlank() }
+                ?.trim()
+                .orEmpty()
+            if (leadSentence.isNotBlank() && leadSentence.length <= 220) {
+                return "$leadSentence\n\n$overview"
+            }
+        }
+        return overview
+    }
+
+    private fun isTargetedCloudReplyConsistent(
+        cloudReply: String,
+        targeted: List<EvaluatedCapability>,
+        summary: CapabilityStatusSummary
+    ): Boolean {
+        if (containsMismatchedStatusCounts(cloudReply, summary)) return false
+        val lower = cloudReply.lowercase(Locale.ROOT)
+        for (cap in targeted) {
+            if (cap.status != CapabilityStatus.AVAILABLE) {
+                val falselyClaimsAvailable = lower.contains("${cap.name.lowercase(Locale.ROOT)} is available") ||
+                    lower.contains("${cap.name.lowercase(Locale.ROOT)} available hai")
+                if (falselyClaimsAvailable) return false
+            }
+        }
+        return true
+    }
+
+    private fun containsMismatchedStatusCounts(text: String, summary: CapabilityStatusSummary): Boolean {
+        val statusChecks = listOf(
+            CapabilityStatus.AVAILABLE to Regex("(\\d+)\\s+available\\b", RegexOption.IGNORE_CASE),
+            CapabilityStatus.NEEDS_PERMISSION to Regex("(\\d+)\\s+needs?\\s+permission\\b", RegexOption.IGNORE_CASE),
+            CapabilityStatus.NEEDS_API_KEY to Regex("(\\d+)\\s+needs?\\s+api\\s*key\\b", RegexOption.IGNORE_CASE),
+            CapabilityStatus.NEEDS_INTERNET to Regex("(\\d+)\\s+needs?\\s+internet\\b", RegexOption.IGNORE_CASE),
+            CapabilityStatus.SETUP_REQUIRED to Regex("(\\d+)\\s+setup\\s+required\\b", RegexOption.IGNORE_CASE),
+            CapabilityStatus.NOT_IMPLEMENTED to Regex("(\\d+)\\s+not\\s+implemented\\b", RegexOption.IGNORE_CASE),
+            CapabilityStatus.TEMPORARILY_UNAVAILABLE to Regex("(\\d+)\\s+(?:temporarily|temp\\.?)+\\s+unavailable\\b", RegexOption.IGNORE_CASE)
+        )
+        for ((status, regex) in statusChecks) {
+            val match = regex.find(text) ?: continue
+            val cited = match.groupValues[1].toIntOrNull() ?: continue
+            if (cited != summary.countFor(status)) return true
+        }
+        return false
+    }
+
+    /**
+     * Compact, grounded inventory injected into Gemini REST & Gemini Live prompts so the AI Brain
+     * knows exact live capability statuses and exact counts for all 7 statuses.
+     */
+    fun buildCapabilityContextForAi(
+        query: String? = null,
+        reportSnapshot: SelfAwarenessReport? = null
+    ): String {
+        val liveReport = reportSnapshot ?: refresh()
+        val summary = liveReport.summary
         val targeted = if (!query.isNullOrBlank()) matchCapabilitiesInQuery(query, liveReport) else emptyList()
         return buildString {
-            append("RAFEL LIVE SELF-AWARENESS SNAPSHOT (AUTHORITATIVE — NEVER CLAIM AN UNAVAILABLE FEATURE WORKS NOW):\n")
+            append("RAFEL LIVE SELF-AWARENESS SNAPSHOT (AUTHORITATIVE — NEVER PARAPHRASE COUNTS OR CLAIM UNAVAILABLE FEATURES WORK):\n")
+            append("Total Capabilities: ${summary.totalCapabilities} | ")
             append("Internet: ${if (liveReport.isInternetAvailable) "ONLINE" else "OFFLINE"} | ")
             append("Gemini Key: ${if (liveReport.isGeminiApiKeyConfigured) "CONFIGURED" else "MISSING"} | ")
             append("Cloud AI: ${if (liveReport.isCloudInferenceEnabled) "ENABLED" else "DISABLED"}\n")
@@ -135,43 +218,41 @@ class SelfAwarenessEngine private constructor(context: Context) {
                 }
             }
 
-            val availableNames = liveReport.availableCapabilities.joinToString(", ") { it.name }
-            append("AVAILABLE NOW (${liveReport.availableCapabilities.size}): ${availableNames.ifBlank { "None" }}\n")
-
-            if (liveReport.needsPermissionCapabilities.isNotEmpty()) {
-                append("NEEDS PERMISSION: ")
-                append(
-                    liveReport.needsPermissionCapabilities.joinToString("; ") { cap ->
-                        val missing = cap.missingPermissions.joinToString("+") { it.label }
-                        "${cap.name} (missing: $missing)"
-                    }
-                )
-                append("\n")
-            }
-
-            if (liveReport.needsApiKeyCapabilities.isNotEmpty()) {
-                append("NEEDS API KEY: ")
-                append(liveReport.needsApiKeyCapabilities.joinToString(", ") { "${it.name} (${it.definition.apiKeyName})" })
-                append("\n")
-            }
-
-            if (liveReport.needsInternetCapabilities.isNotEmpty()) {
-                append("NEEDS INTERNET: ")
-                append(liveReport.needsInternetCapabilities.joinToString(", ") { it.name })
-                append("\n")
-            }
-
-            if (liveReport.setupRequiredCapabilities.isNotEmpty() || liveReport.temporarilyUnavailableCapabilities.isNotEmpty()) {
-                val combined = liveReport.setupRequiredCapabilities + liveReport.temporarilyUnavailableCapabilities
-                append("SETUP/TOGGLE REQUIRED: ")
-                append(combined.joinToString("; ") { "${it.name} [${it.status.name}: ${it.statusReason}]" })
-                append("\n")
-            }
-
-            if (liveReport.notImplementedCapabilities.isNotEmpty()) {
-                append("NOT IMPLEMENTED: ")
-                append(liveReport.notImplementedCapabilities.joinToString(", ") { it.name })
-            }
+            append("AVAILABLE (${summary.availableCount}): ${liveReport.availableCapabilities.joinToString(", ") { it.name }.ifBlank { "None" }}\n")
+            append("NEEDS_PERMISSION (${summary.needsPermissionCount}): ")
+            append(
+                liveReport.needsPermissionCapabilities.joinToString("; ") { cap ->
+                    val missing = cap.missingPermissions.joinToString("+") { it.label }
+                    "${cap.name} (missing: $missing)"
+                }.ifBlank { "None" }
+            )
+            append("\n")
+            append("NEEDS_API_KEY (${summary.needsApiKeyCount}): ")
+            append(
+                liveReport.needsApiKeyCapabilities.joinToString(", ") {
+                    "${it.name} (${it.definition.apiKeyName})"
+                }.ifBlank { "None" }
+            )
+            append("\n")
+            append("NEEDS_INTERNET (${summary.needsInternetCount}): ")
+            append(liveReport.needsInternetCapabilities.joinToString(", ") { it.name }.ifBlank { "None" })
+            append("\n")
+            append("SETUP_REQUIRED (${summary.setupRequiredCount}): ")
+            append(
+                liveReport.setupRequiredCapabilities.joinToString("; ") {
+                    "${it.name} (${it.statusReason})"
+                }.ifBlank { "None" }
+            )
+            append("\n")
+            append("NOT_IMPLEMENTED (${summary.notImplementedCount}): ")
+            append(liveReport.notImplementedCapabilities.joinToString(", ") { it.name }.ifBlank { "None" })
+            append("\n")
+            append("TEMPORARILY_UNAVAILABLE (${summary.temporarilyUnavailableCount}): ")
+            append(
+                liveReport.temporarilyUnavailableCapabilities.joinToString("; ") {
+                    "${it.name} (${it.statusReason})"
+                }.ifBlank { "None" }
+            )
         }.trim()
     }
 
@@ -243,51 +324,59 @@ class SelfAwarenessEngine private constructor(context: Context) {
     }
 
     private fun formatOverviewAnswer(report: SelfAwarenessReport, hindiStyle: Boolean): String {
+        val summary = report.summary
         val available = report.availableCapabilities
         val needsPerm = report.needsPermissionCapabilities
         val needsKey = report.needsApiKeyCapabilities
         val needsNet = report.needsInternetCapabilities
-        val setupOrPaused = report.setupRequiredCapabilities + report.temporarilyUnavailableCapabilities
+        val setupReq = report.setupRequiredCapabilities
         val notImpl = report.notImplementedCapabilities
+        val tempUnavailable = report.temporarilyUnavailableCapabilities
 
         return buildString {
             if (hindiStyle) {
-                append("Meri live self-awareness report ke hisab se abhi yeh features ka exact status hai:\n")
+                append("Meri live self-awareness report (Total ${summary.totalCapabilities} capabilities) ke hisab se exact status yeh hai:\n")
             } else {
-                append("Here is my live capability status right now:\n")
+                append("Here is my live capability status (Total ${summary.totalCapabilities} capabilities):\n")
             }
 
-            if (available.isNotEmpty()) {
-                append("\n• Available (${available.size}): ")
-                append(available.joinToString(", ") { it.name })
-            }
+            append("\n• Available (${summary.availableCount}): ")
+            append(available.joinToString(", ") { it.name }.ifBlank { "None" })
 
-            if (needsPerm.isNotEmpty()) {
-                append("\n• Needs Permission (${needsPerm.size}): ")
-                append(needsPerm.joinToString("; ") { cap ->
+            append("\n• Needs Permission (${summary.needsPermissionCount}): ")
+            append(
+                needsPerm.joinToString("; ") { cap ->
                     "${cap.name} [${cap.missingPermissions.joinToString(", ") { it.label }}]"
-                })
-            }
+                }.ifBlank { "None" }
+            )
 
-            if (needsKey.isNotEmpty()) {
-                append("\n• Needs API Key (${needsKey.size}): ")
-                append(needsKey.joinToString(", ") { "${it.name} (${it.definition.apiKeyName})" })
-            }
+            append("\n• Needs API Key (${summary.needsApiKeyCount}): ")
+            append(
+                needsKey.joinToString(", ") {
+                    "${it.name} (${it.definition.apiKeyName})"
+                }.ifBlank { "None" }
+            )
 
-            if (needsNet.isNotEmpty()) {
-                append("\n• Needs Internet (${needsNet.size}): ")
-                append(needsNet.joinToString(", ") { it.name })
-            }
+            append("\n• Needs Internet (${summary.needsInternetCount}): ")
+            append(needsNet.joinToString(", ") { it.name }.ifBlank { "None" })
 
-            if (setupOrPaused.isNotEmpty()) {
-                append("\n• Setup / Toggle Required (${setupOrPaused.size}): ")
-                append(setupOrPaused.joinToString("; ") { "${it.name} (${it.status.label})" })
-            }
+            append("\n• Setup Required (${summary.setupRequiredCount}): ")
+            append(
+                setupReq.joinToString("; ") {
+                    val items = it.missingSetupItems.joinToString(", ").ifBlank { it.statusReason }
+                    "${it.name} [$items]"
+                }.ifBlank { "None" }
+            )
 
-            if (notImpl.isNotEmpty()) {
-                append("\n• Not Implemented (${notImpl.size}): ")
-                append(notImpl.joinToString(", ") { it.name })
-            }
+            append("\n• Not Implemented (${summary.notImplementedCount}): ")
+            append(notImpl.joinToString(", ") { it.name }.ifBlank { "None" })
+
+            append("\n• Temporarily Unavailable (${summary.temporarilyUnavailableCount}): ")
+            append(
+                tempUnavailable.joinToString("; ") {
+                    "${it.name} [${it.statusReason}]"
+                }.ifBlank { "None" }
+            )
 
             if (hindiStyle) {
                 append("\n\nPoori live details dekhne ke liye Settings > Capability Center khol sakte ho.")
@@ -305,6 +394,10 @@ class SelfAwarenessEngine private constructor(context: Context) {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: SelfAwarenessEngine(context.applicationContext ?: context).also { INSTANCE = it }
             }
+        }
+
+        fun refreshIfInitialized() {
+            INSTANCE?.refresh()
         }
 
         fun resetInstanceForTesting() {

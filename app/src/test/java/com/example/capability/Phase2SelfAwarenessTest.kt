@@ -6,8 +6,10 @@ import android.content.Context
 import android.content.pm.PackageInfo
 import android.provider.Settings
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ApplicationProvider
@@ -325,9 +327,17 @@ class Phase2SelfAwarenessTest {
         assertTrue("AI Brain payload must contain live Self-Awareness Snapshot",
             sentPrompt.contains("RAFEL LIVE SELF-AWARENESS SNAPSHOT")
         )
-        assertTrue("Snapshot must list Offline On-Device LLM or Cloud Sync as NOT IMPLEMENTED",
-            sentPrompt.contains("NOT IMPLEMENTED")
+        assertTrue("Snapshot must list Offline On-Device LLM or Cloud Sync as NOT_IMPLEMENTED",
+            sentPrompt.contains("NOT_IMPLEMENTED")
         )
+        val summary = engine.getCurrentReport().summary
+        assertTrue(reply.contains("Available (${summary.availableCount})"))
+        assertTrue(reply.contains("Needs Permission (${summary.needsPermissionCount})"))
+        assertTrue(reply.contains("Needs API Key (${summary.needsApiKeyCount})"))
+        assertTrue(reply.contains("Needs Internet (${summary.needsInternetCount})"))
+        assertTrue(reply.contains("Setup Required (${summary.setupRequiredCount})"))
+        assertTrue(reply.contains("Not Implemented (${summary.notImplementedCount})"))
+        assertTrue(reply.contains("Temporarily Unavailable (${summary.temporarilyUnavailableCount})"))
     }
 
     @Test
@@ -362,5 +372,128 @@ class Phase2SelfAwarenessTest {
         composeTestRule.onNodeWithTag("filter_chip_available").performClick()
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("capability_card_camera_vision").assertIsDisplayed()
+    }
+
+    @Test
+    fun sharedStatusAggregation_countsAll31CapabilitiesExactlyOnceAcross7Statuses() {
+        val report = engine.refresh()
+        val summary = report.summary
+
+        assertEquals(31, report.capabilities.size)
+        assertEquals(31, summary.totalCapabilities)
+        assertEquals(31, summary.accountedTotal)
+        assertEquals(report.availableCapabilities.size, summary.availableCount)
+        assertEquals(report.needsPermissionCapabilities.size, summary.needsPermissionCount)
+        assertEquals(report.needsApiKeyCapabilities.size, summary.needsApiKeyCount)
+        assertEquals(report.needsInternetCapabilities.size, summary.needsInternetCount)
+        assertEquals(report.setupRequiredCapabilities.size, summary.setupRequiredCount)
+        assertEquals(report.notImplementedCapabilities.size, summary.notImplementedCount)
+        assertEquals(report.temporarilyUnavailableCapabilities.size, summary.temporarilyUnavailableCount)
+
+        // Verify direct call to shared aggregator yields identical summary
+        assertEquals(summary, engine.aggregateStatuses(report.capabilities))
+    }
+
+    @Test
+    fun regression_capabilityCenterUiCountsAndAiResponsesAlwaysMatchAcross7StatusesAndRefresh() = runBlocking {
+        // Configure online + valid Gemini API key, but leave permissions/SOS/Composio incomplete
+        SecureApiKeyStore.saveApiKey(context, "AIzaSyPhase2RegressionKey1234567890abcd")
+
+        // Deliberately simulate an LLM that tries to output mismatched counts (like physical device 23 vs 24 bug)
+        val hallucinatingClient = GeminiTextClient(
+            client = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val payload = """
+                        {"candidates":[{"content":{"parts":[{"text":"Abhi 23 Available, 3 Needs Permission, 1 Needs API Key, 2 Setup Required, 2 Not Implemented hain."}]}}]}
+                    """.trimIndent()
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(payload.toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
+                .build(),
+            aiModelManager = modelManager
+        )
+        conversationManager.geminiTextClientOverride = hallucinatingClient
+
+        composeTestRule.setContent {
+            MyApplicationTheme(darkTheme = true) {
+                CapabilityCenterScreen(
+                    onOpenSettingsTarget = {},
+                    onOpenApiKeyDialog = {},
+                    onNavigateHomeScreenShare = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        val initialSummary = engine.getCurrentReport().summary
+        assertEquals(31, initialSummary.accountedTotal)
+
+        // Verify UI shows separate stat pills for ALL 7 statuses (no ambiguous Key/Net/Setup grouping)
+        composeTestRule.onNodeWithTag("stat_pill_available").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("stat_pill_needs_permission").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("stat_pill_needs_api_key").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("stat_pill_needs_internet").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("stat_pill_setup_required").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("stat_pill_not_implemented").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("stat_pill_temporarily_unavailable").assertIsDisplayed()
+        composeTestRule.onNodeWithText(
+            "${initialSummary.availableCount} of ${initialSummary.totalCapabilities} Available"
+        ).assertIsDisplayed()
+
+        // Verify filter chip labels expose exact individual counts matching shared summary
+        composeTestRule.onNodeWithTag("filter_chip_available", useUnmergedTree = true).assertIsDisplayed()
+        composeTestRule.onNodeWithText("Available (${initialSummary.availableCount})").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Needs Permission (${initialSummary.needsPermissionCount})").assertIsDisplayed()
+
+        // Query AI and prove hallucinated LLM counts are rejected in favor of exact snapshot counts
+        val aiReplyBeforeRefresh = conversationManager.generateNaturalReply("What can you do?")
+        assertTrue(aiReplyBeforeRefresh.contains("Total ${initialSummary.totalCapabilities} capabilities"))
+        assertTrue(aiReplyBeforeRefresh.contains("Available (${initialSummary.availableCount})"))
+        assertTrue(aiReplyBeforeRefresh.contains("Needs Permission (${initialSummary.needsPermissionCount})"))
+        assertTrue(aiReplyBeforeRefresh.contains("Needs API Key (${initialSummary.needsApiKeyCount})"))
+        assertTrue(aiReplyBeforeRefresh.contains("Needs Internet (${initialSummary.needsInternetCount})"))
+        assertTrue(aiReplyBeforeRefresh.contains("Setup Required (${initialSummary.setupRequiredCount})"))
+        assertTrue(aiReplyBeforeRefresh.contains("Not Implemented (${initialSummary.notImplementedCount})"))
+        assertTrue(aiReplyBeforeRefresh.contains("Temporarily Unavailable (${initialSummary.temporarilyUnavailableCount})"))
+        assertFalse(
+            "Hallucinated LLM mismatch count must never appear in AI response",
+            aiReplyBeforeRefresh.contains("23 Available")
+        )
+
+        // Now change live state: grant CAMERA + RECORD_AUDIO, add SOS contact, set Composio key
+        Shadows.shadowOf(app).grantPermissions(
+            Manifest.permission.CAMERA,
+            Manifest.permission.RECORD_AUDIO
+        )
+        SosManager.addTrustedContact(context, "Dad", "+919811112222")
+        SecureApiKeyStore.saveComposioApiKey(context, "composio-test-key-123")
+
+        // Trigger UI Refresh button and verify BOTH UI and AI state reflect exact same new counts
+        composeTestRule.onNodeWithTag("capability_refresh_button").performClick()
+        composeTestRule.waitForIdle()
+
+        val updatedSummary = engine.getCurrentReport().summary
+        assertEquals(31, updatedSummary.accountedTotal)
+        assertTrue(updatedSummary.availableCount > initialSummary.availableCount)
+        assertEquals(0, updatedSummary.needsApiKeyCount)
+
+        composeTestRule.onNodeWithText(
+            "${updatedSummary.availableCount} of ${updatedSummary.totalCapabilities} Available"
+        ).assertIsDisplayed()
+        composeTestRule.onNodeWithText("Available (${updatedSummary.availableCount})").assertIsDisplayed()
+
+        val aiReplyAfterRefresh = conversationManager.generateNaturalReply("Tum kya kar sakte ho?")
+        assertTrue(aiReplyAfterRefresh.contains("Available (${updatedSummary.availableCount})"))
+        assertTrue(aiReplyAfterRefresh.contains("Needs Permission (${updatedSummary.needsPermissionCount})"))
+        assertTrue(aiReplyAfterRefresh.contains("Needs API Key (${updatedSummary.needsApiKeyCount})"))
+        assertTrue(aiReplyAfterRefresh.contains("Needs Internet (${updatedSummary.needsInternetCount})"))
+        assertTrue(aiReplyAfterRefresh.contains("Setup Required (${updatedSummary.setupRequiredCount})"))
+        assertTrue(aiReplyAfterRefresh.contains("Not Implemented (${updatedSummary.notImplementedCount})"))
+        assertTrue(aiReplyAfterRefresh.contains("Temporarily Unavailable (${updatedSummary.temporarilyUnavailableCount})"))
     }
 }

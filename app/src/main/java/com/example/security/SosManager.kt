@@ -70,6 +70,7 @@ object SosManager {
 
     private fun saveTrustedContacts(context: Context, contacts: List<SosContact>) {
         prefs(context).edit().putString(KEY_CONTACTS_JSON, json.encodeToString(contacts)).apply()
+        com.example.capability.SelfAwarenessEngine.refreshIfInitialized()
     }
 
     fun getSosMessage(context: Context): String {

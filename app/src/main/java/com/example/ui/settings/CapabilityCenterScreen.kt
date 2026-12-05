@@ -70,14 +70,22 @@ import com.example.capability.EvaluatedCapability
 import com.example.capability.SelfAwarenessEngine
 import com.example.util.PermissionHelper
 
-private enum class CapabilityFilter(val label: String, val tag: String) {
-    ALL("All", "filter_chip_all"),
-    AVAILABLE("Available", "filter_chip_available"),
-    NEEDS_PERMISSION("Needs Permission", "filter_chip_permission"),
-    NEEDS_SETUP_OR_CONFIG("Key / Net / Setup", "filter_chip_setup"),
-    NOT_IMPLEMENTED("Not Implemented", "filter_chip_not_implemented")
+private enum class CapabilityFilter(
+    val label: String,
+    val status: CapabilityStatus?,
+    val tag: String
+) {
+    ALL("All", null, "filter_chip_all"),
+    AVAILABLE("Available", CapabilityStatus.AVAILABLE, "filter_chip_available"),
+    NEEDS_PERMISSION("Needs Permission", CapabilityStatus.NEEDS_PERMISSION, "filter_chip_permission"),
+    NEEDS_API_KEY("Needs API Key", CapabilityStatus.NEEDS_API_KEY, "filter_chip_api_key"),
+    NEEDS_INTERNET("Needs Internet", CapabilityStatus.NEEDS_INTERNET, "filter_chip_internet"),
+    SETUP_REQUIRED("Setup Required", CapabilityStatus.SETUP_REQUIRED, "filter_chip_setup_required"),
+    NOT_IMPLEMENTED("Not Implemented", CapabilityStatus.NOT_IMPLEMENTED, "filter_chip_not_implemented"),
+    TEMPORARILY_UNAVAILABLE("Temp. Unavailable", CapabilityStatus.TEMPORARILY_UNAVAILABLE, "filter_chip_temporarily_unavailable")
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun CapabilityCenterScreen(
     onOpenSettingsTarget: (CapabilitySettingsTarget) -> Unit,
@@ -87,6 +95,7 @@ internal fun CapabilityCenterScreen(
     val context = LocalContext.current
     val engine = remember(context) { SelfAwarenessEngine.getInstance(context) }
     val report by engine.report.collectAsState()
+    val summary = report.summary
     var activeFilter by remember { mutableStateOf(CapabilityFilter.ALL) }
 
     LaunchedEffect(Unit) {
@@ -105,17 +114,11 @@ internal fun CapabilityCenterScreen(
     }
 
     val filteredCapabilities = remember(report, activeFilter) {
-        when (activeFilter) {
-            CapabilityFilter.ALL -> report.capabilities
-            CapabilityFilter.AVAILABLE -> report.availableCapabilities
-            CapabilityFilter.NEEDS_PERMISSION -> report.needsPermissionCapabilities
-            CapabilityFilter.NEEDS_SETUP_OR_CONFIG -> report.capabilities.filter {
-                it.status == CapabilityStatus.NEEDS_API_KEY ||
-                    it.status == CapabilityStatus.NEEDS_INTERNET ||
-                    it.status == CapabilityStatus.SETUP_REQUIRED ||
-                    it.status == CapabilityStatus.TEMPORARILY_UNAVAILABLE
-            }
-            CapabilityFilter.NOT_IMPLEMENTED -> report.notImplementedCapabilities
+        val targetStatus = activeFilter.status
+        if (targetStatus == null) {
+            report.capabilities
+        } else {
+            report.capabilities.filter { it.status == targetStatus }
         }
     }
 
@@ -131,7 +134,7 @@ internal fun CapabilityCenterScreen(
             SettingsCategoryHeader("SELF-AWARENESS & LIVE CAPABILITIES")
         }
 
-        // Summary Dashboard Card
+        // Summary Dashboard Card (all 7 statuses shown separately from shared summary)
         item {
             Card(
                 modifier = Modifier
@@ -149,7 +152,7 @@ internal fun CapabilityCenterScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "${report.availableCapabilities.size} of ${report.capabilities.size} Ready",
+                                text = "${summary.availableCount} of ${summary.totalCapabilities} Available",
                                 color = Color.White,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 17.sp
@@ -182,43 +185,74 @@ internal fun CapabilityCenterScreen(
                         }
                     }
 
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        maxItemsInEachRow = 3
                     ) {
                         SummaryStatPill(
                             label = "Available",
-                            count = report.availableCapabilities.size,
+                            count = summary.availableCount,
                             color = StatusGreen,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("stat_pill_available")
                         )
                         SummaryStatPill(
-                            label = "Permission",
-                            count = report.needsPermissionCapabilities.size,
+                            label = "Needs Permission",
+                            count = summary.needsPermissionCount,
                             color = SettingsGold,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("stat_pill_needs_permission")
                         )
                         SummaryStatPill(
-                            label = "Key/Net/Setup",
-                            count = report.needsApiKeyCapabilities.size +
-                                report.needsInternetCapabilities.size +
-                                report.setupRequiredCapabilities.size +
-                                report.temporarilyUnavailableCapabilities.size,
+                            label = "Needs API Key",
+                            count = summary.needsApiKeyCount,
+                            color = StatusOrange,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("stat_pill_needs_api_key")
+                        )
+                        SummaryStatPill(
+                            label = "Needs Internet",
+                            count = summary.needsInternetCount,
                             color = Color(0xFF00E5FF),
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("stat_pill_needs_internet")
                         )
                         SummaryStatPill(
-                            label = "Unbuilt",
-                            count = report.notImplementedCapabilities.size,
-                            color = Color(0xFF9E9E9E),
-                            modifier = Modifier.weight(1f)
+                            label = "Setup Required",
+                            count = summary.setupRequiredCount,
+                            color = Color(0xFFFFAB40),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("stat_pill_setup_required")
+                        )
+                        SummaryStatPill(
+                            label = "Not Implemented",
+                            count = summary.notImplementedCount,
+                            color = Color(0xFFB0BEC5),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("stat_pill_not_implemented")
+                        )
+                        SummaryStatPill(
+                            label = "Temp. Unavailable",
+                            count = summary.temporarilyUnavailableCount,
+                            color = StatusRed,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("stat_pill_temporarily_unavailable")
                         )
                     }
                 }
             }
         }
 
-        // Filter Chips
+        // Separate Filter Chips (no ambiguous combined statuses)
         item {
             LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -226,12 +260,17 @@ internal fun CapabilityCenterScreen(
             ) {
                 items(CapabilityFilter.entries) { filter ->
                     val selected = activeFilter == filter
+                    val count = if (filter.status == null) {
+                        summary.totalCapabilities
+                    } else {
+                        summary.countFor(filter.status)
+                    }
                     FilterChip(
                         selected = selected,
                         onClick = { activeFilter = filter },
                         label = {
                             Text(
-                                text = filter.label,
+                                text = "${filter.label} ($count)",
                                 fontSize = 12.sp,
                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
                             )

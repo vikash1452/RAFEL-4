@@ -163,7 +163,7 @@ object SecureApiKeyStore {
     fun saveApiKey(context: Context, apiKey: String): Boolean {
         val appContext = context.applicationContext
         val trimmed = apiKey.trim()
-        return if (trimmed.isBlank()) {
+        val result = if (trimmed.isBlank()) {
             val removed = removeFromSecureStorage(appContext)
             if (removed) {
                 clearLegacyPlaintextKeys(appContext)
@@ -179,12 +179,15 @@ object SecureApiKeyStore {
             }
             verified
         }
+        com.example.capability.SelfAwarenessEngine.refreshIfInitialized()
+        return result
     }
 
     fun clearApiKey(context: Context) {
         val appContext = context.applicationContext
         clearLegacyPlaintextKeys(appContext)
         removeFromSecureStorage(appContext)
+        com.example.capability.SelfAwarenessEngine.refreshIfInitialized()
     }
 
     fun getComposioApiKey(context: Context): String {
@@ -211,7 +214,7 @@ object SecureApiKeyStore {
             return clearComposioApiKey(appContext)
         }
         val encPrefs = getEncryptedPrefsOrNull(appContext)
-        return if (encPrefs != null) {
+        val result = if (encPrefs != null) {
             try {
                 val committed = encPrefs.edit()
                     .putString(KEY_COMPOSIO_API_KEY, trimmed)
@@ -227,12 +230,14 @@ object SecureApiKeyStore {
         } else {
             false
         }
+        com.example.capability.SelfAwarenessEngine.refreshIfInitialized()
+        return result
     }
 
     fun clearComposioApiKey(context: Context): Boolean {
         val appContext = context.applicationContext
         val encPrefs = getEncryptedPrefsOrNull(appContext)
-        return if (encPrefs != null) {
+        val result = if (encPrefs != null) {
             try {
                 encPrefs.edit().remove(KEY_COMPOSIO_API_KEY).commit()
             } catch (_: Throwable) {
@@ -245,6 +250,8 @@ object SecureApiKeyStore {
         } else {
             false
         }
+        com.example.capability.SelfAwarenessEngine.refreshIfInitialized()
+        return result
     }
 
     private fun clearLegacyPlaintextKeys(appContext: Context) {

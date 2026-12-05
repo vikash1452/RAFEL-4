@@ -268,7 +268,7 @@ fun RafelSettingsScreen(
                                 icon = Icons.Default.AutoAwesome,
                                 title = "Capability Center",
                                 subtitle = "Live feature readiness, missing permissions, API keys, internet & unimplemented checks",
-                                badgeText = "${awarenessReport.availableCapabilities.size}/${awarenessReport.capabilities.size} READY",
+                                badgeText = "${awarenessReport.summary.availableCount}/${awarenessReport.summary.totalCapabilities} AVAILABLE",
                                 onClick = {
                                     com.example.capability.SelfAwarenessEngine.getInstance(context).refresh()
                                     currentRoute = SettingsHubRoute.CAPABILITY_CENTER
