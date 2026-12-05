@@ -65,6 +65,8 @@ enum class AssistantIntent {
     CONNECT_COMPOSIO_APP,
     LIST_COMPOSIO_APPS,
     EXECUTE_COMPOSIO_ACTION,
+    SAVE_MEMORY,
+    RECALL_MEMORY,
     UNKNOWN
 }
 
@@ -225,6 +227,18 @@ object AssistantIntentRouter {
             )
         }
 
+        // 3B. Informational "how/what" questions about tools must NEVER trigger device execution
+        if (isInformationalHowOrWhatQuestion(raw)) {
+            return SemanticIntentResult(
+                intent = AssistantIntent.QUESTION,
+                explicitAction = false,
+                target = raw.trim(),
+                secondaryData = null,
+                confidence = 0.96f,
+                reason = "Informational how/what question classified safely as QUESTION"
+            )
+        }
+
         // Strip optional conversational filler ("Hey Rafel ...", "राफेल जरा ...", "... please") for command matching
         val commandClean = stripConversationalFillers(clean)
         matchDailyBriefing(commandClean)?.let { return it }
@@ -292,11 +306,12 @@ object AssistantIntentRouter {
         matchScreenShare(commandClean, raw)?.let { return it }
         matchAccessibilityGesture(commandClean)?.let { return it }
 
-        // 5B. Alarm, Timer, Notes, Reminders & Expense Tracker
+        // 5B. Alarm, Timer, Notes, Reminders, Long-Term Memory & Expense Tracker
         matchAlarmAndTimer(commandClean, raw)?.let { return it }
         matchExpenseTracker(commandClean, raw)?.let { return it }
         matchClipboard(commandClean, raw)?.let { return it }
         matchReminderAndNotes(commandClean, raw)?.let { return it }
+        matchMemoryCommands(commandClean, raw)?.let { return it }
 
         // 5C. Recent Call Logs (must precede CALL_CONTACT so "missed call kiska tha" isn't treated as calling)
         matchRecentCalls(commandClean)?.let { return it }
@@ -1299,23 +1314,41 @@ object AssistantIntentRouter {
     }
 
     private fun matchDeviceControl(clean: String): SemanticIntentResult? {
-        if (clean in listOf(
-                "turn on torch", "turn on flashlight", "torch on", "flashlight on", "torch jalao", "torch on karo", "flashlight jalao",
-                "टॉर्च जलाओ", "टॉर्च जला दो", "टॉर्च ऑन करो", "टॉर्च चालू करो", "फ्लैशलाइट जलाओ", "फ्लैशलाइट ऑन करो", "फ्लैश लाइट जलाओ"
-            )
-        ) {
-            return SemanticIntentResult(AssistantIntent.DEVICE_CONTROL, true, "torch_on", null, 0.98f, "Torch ON command")
-        }
-        if (clean in listOf(
-                "turn off torch", "turn off flashlight", "torch off", "flashlight off", "torch band karo", "flashlight band karo",
-                "टॉर्च बंद करो", "टॉर्च बंद कर दो", "टॉर्च ऑफ करो", "फ्लैशलाइट बंद करो", "फ्लैशलाइट ऑफ करो"
-            )
-        ) {
-            return SemanticIntentResult(AssistantIntent.DEVICE_CONTROL, true, "torch_off", null, 0.98f, "Torch OFF command")
+        val isTorchUtterance = clean.contains("torch") || clean.contains("flashlight") ||
+            clean.contains("टॉर्च") || clean.contains("फ्लैशलाइट") || clean.contains("फ्लैश लाइट")
+        if (isTorchUtterance) {
+            if (clean in listOf(
+                    "turn on torch", "turn on flashlight", "torch on", "flashlight on", "torch jalao", "torch on karo", "torch on kar", "flashlight jalao", "flashlight on karo", "flashlight chalu karo", "torch chalu karo",
+                    "टॉर्च जलाओ", "टॉर्च जला दो", "टॉर्च ऑन करो", "टॉर्च चालू करो", "फ्लैशलाइट जलाओ", "फ्लैशलाइट ऑन करो", "फ्लैशलाइट चालू करो", "फ्लैश लाइट जलाओ"
+                ) || clean.contains("turn on") || clean.contains(" on") || clean.contains("jalao") || clean.contains("chalu") ||
+                clean.contains("जला") || clean.contains("ऑन") || clean.contains("चालू")
+            ) {
+                return SemanticIntentResult(AssistantIntent.DEVICE_CONTROL, true, "torch_on", null, 0.98f, "Torch ON command")
+            }
+            if (clean in listOf(
+                    "turn off torch", "turn off flashlight", "torch off", "flashlight off", "torch band karo", "torch band kar do", "flashlight band karo", "flashlight off karo",
+                    "टॉर्च बंद करो", "टॉर्च बंद कर दो", "टॉर्च ऑफ करो", "फ्लैशलाइट बंद करो", "फ्लैशलाइट ऑफ करो"
+                ) || clean.contains("turn off") || clean.contains(" off") || clean.contains("band") ||
+                clean.contains("बंद") || clean.contains("ऑफ")
+            ) {
+                return SemanticIntentResult(AssistantIntent.DEVICE_CONTROL, true, "torch_off", null, 0.98f, "Torch OFF command")
+            }
+            if (clean.contains("toggle") || clean.contains("switch") || clean.contains("टॉगल") ||
+                clean.contains("पलटो") || clean in listOf("flashlight", "torch", "टॉर्च", "फ्लैशलाइट")
+            ) {
+                return SemanticIntentResult(AssistantIntent.DEVICE_CONTROL, true, "torch_toggle", null, 0.96f, "Torch toggle command")
+            }
         }
         if (clean.contains("volume") || clean.contains("awaz") ||
             clean.contains("वॉल्यूम") || clean.contains("आवाज") || clean.contains("आवाज़")
         ) {
+            val pctMatch = Regex("\\b(\\d{1,3})\\s*(?:percent|%)?\\b").find(clean)
+            if (pctMatch != null && (clean.contains("%") || clean.contains("percent") || clean.contains("kar") || clean.contains("set") || clean.contains("कर"))) {
+                val pct = pctMatch.groupValues[1].toIntOrNull()?.coerceIn(0, 100)
+                if (pct != null) {
+                    return SemanticIntentResult(AssistantIntent.DEVICE_CONTROL, true, "volume_percent", pct.toString(), 0.96f, "Volume percent command ($pct%)")
+                }
+            }
             val dir = when {
                 (clean.contains("mute") || clean.contains("म्यूट")) &&
                     !clean.contains("unmute") && !clean.contains("अनम्यूट") -> "mute"
@@ -1459,13 +1492,24 @@ object AssistantIntentRouter {
                     clean.contains("wake") || clean.contains("लगा") || clean.contains("सेट") || clean.contains("बजे")
                 )
         ) {
-            val (hour, minute) = parseTimeHourMinute(raw)
+            val parsed = parseAlarmTimeDetails(raw)
+            if (parsed == null) {
+                return SemanticIntentResult(
+                    intent = AssistantIntent.SET_ALARM,
+                    explicitAction = true,
+                    target = "NEEDS_TIME",
+                    secondaryData = null,
+                    confidence = 0.92f,
+                    reason = "Alarm request is missing explicit time"
+                )
+            }
+            val (hour, minute, ambiguousPeriod) = parsed
             val timeFormatted = String.format(Locale.US, "%02d:%02d", hour, minute)
             return SemanticIntentResult(
                 intent = AssistantIntent.SET_ALARM,
                 explicitAction = true,
                 target = timeFormatted,
-                secondaryData = null,
+                secondaryData = if (ambiguousPeriod) "AMBIGUOUS_PERIOD" else extractAlarmLabel(raw),
                 confidence = 0.96f,
                 reason = "Explicit alarm scheduling request for $timeFormatted"
             )
@@ -1473,7 +1517,7 @@ object AssistantIntentRouter {
 
         val hasTimer = clean.contains("timer") || clean.contains("टाइमर")
         if (hasTimer) {
-            val seconds = parseDurationSeconds(clean)
+            val seconds = parseDurationSeconds(raw)
             return SemanticIntentResult(
                 intent = AssistantIntent.SET_TIMER,
                 explicitAction = true,
@@ -1487,47 +1531,102 @@ object AssistantIntentRouter {
         return null
     }
 
-    private fun parseTimeHourMinute(raw: String): Pair<Int, Int> {
-        val lowerRaw = raw.lowercase(Locale.ROOT)
+    private fun normalizeHindiDigitsAndNumberWords(input: String): String {
+        val devDigitMap = mapOf(
+            '०' to '0', '१' to '1', '२' to '2', '३' to '3', '४' to '4',
+            '५' to '5', '६' to '6', '७' to '7', '८' to '8', '९' to '9'
+        )
+        val asciiDigits = buildString(input.length) {
+            for (ch in input) {
+                append(devDigitMap[ch] ?: ch)
+            }
+        }
+        val wordPairs = listOf(
+            Regex("\\b(?:ek|one)\\b|एक") to "1",
+            Regex("\\b(?:do|two)\\b|दो") to "2",
+            Regex("\\b(?:teen|three)\\b|तीन") to "3",
+            Regex("\\b(?:chaar|char|four)\\b|चार") to "4",
+            Regex("\\b(?:paanch|panch|five)\\b|पांच|पाँच") to "5",
+            Regex("\\b(?:chhe|che|six)\\b|छह|छे") to "6",
+            Regex("\\b(?:saat|seven)\\b|सात") to "7",
+            Regex("\\b(?:aath|eight)\\b|आठ") to "8",
+            Regex("\\b(?:nau|nine)\\b|नौ") to "9",
+            Regex("\\b(?:das|ten)\\b|दस") to "10",
+            Regex("\\b(?:gyarah|eleven)\\b|ग्यारह") to "11",
+            Regex("\\b(?:barah|twelve)\\b|बारह") to "12"
+        )
+        var out = asciiDigits.lowercase(Locale.ROOT)
+        for ((rx, digit) in wordPairs) {
+            out = out.replace(rx, digit)
+        }
+        return out
+    }
+
+    private data class ParsedTimeDetails(
+        val hour: Int,
+        val minute: Int,
+        val ambiguousPeriod: Boolean
+    )
+
+    private fun parseAlarmTimeDetails(raw: String): ParsedTimeDetails? {
+        val lowerRaw = normalizeHindiDigitsAndNumberWords(raw)
         val colonMatch = Regex("\\b(\\d{1,2})\\s*[:.]\\s*(\\d{1,2})\\b").find(lowerRaw)
-        var hour = 7
+        var rawHour: Int? = null
         var minute = 0
         if (colonMatch != null) {
-            hour = colonMatch.groupValues[1].toIntOrNull()?.coerceIn(0, 23) ?: 7
+            rawHour = colonMatch.groupValues[1].toIntOrNull()?.coerceIn(0, 23)
             minute = colonMatch.groupValues[2].toIntOrNull()?.coerceIn(0, 59) ?: 0
         } else {
             val numMatch = Regex("\\b(\\d{1,2})\\b").find(lowerRaw)
             if (numMatch != null) {
-                hour = numMatch.groupValues[1].toIntOrNull()?.coerceIn(0, 23) ?: 7
+                rawHour = numMatch.groupValues[1].toIntOrNull()?.coerceIn(0, 23)
             }
-            if (lowerRaw.contains("sava ") || lowerRaw.contains("सवा ")) minute = 15
-            else if (lowerRaw.contains("sadhe ") || lowerRaw.contains("साढ़े ")) minute = 30
-            else if (lowerRaw.contains("paune ") || lowerRaw.contains("पौने ")) {
-                hour = if (hour > 1) hour - 1 else 12
-                minute = 45
+            if (rawHour != null) {
+                if (lowerRaw.contains("sava ") || lowerRaw.contains("सवा ")) minute = 15
+                else if (lowerRaw.contains("sadhe ") || lowerRaw.contains("साढ़े ")) minute = 30
+                else if (lowerRaw.contains("paune ") || lowerRaw.contains("पौने ")) {
+                    rawHour = if (rawHour > 1) rawHour - 1 else 12
+                    minute = 45
+                }
             }
         }
+        if (rawHour == null) return null
 
-        val isPm = lowerRaw.contains("pm") || lowerRaw.contains("shaam") || lowerRaw.contains("sham") ||
+        var hour = rawHour
+        val isPm = Regex("\\bpm\\b").containsMatchIn(lowerRaw) ||
+            lowerRaw.contains("shaam") || lowerRaw.contains("sham") ||
             lowerRaw.contains("raat") || lowerRaw.contains("dopahar") ||
+            lowerRaw.contains("evening") || lowerRaw.contains("night") || lowerRaw.contains("afternoon") ||
             lowerRaw.contains("शाम") || lowerRaw.contains("रात") || lowerRaw.contains("दोपहर")
-        val isAm = lowerRaw.contains("am") || lowerRaw.contains("subah") || lowerRaw.contains("सुबह")
+        val isAm = Regex("\\bam\\b").containsMatchIn(lowerRaw) ||
+            lowerRaw.contains("subah") || lowerRaw.contains("morning") || lowerRaw.contains("सुबह")
 
         if (isPm && hour in 1..11) {
             hour += 12
         } else if (isAm && hour == 12) {
             hour = 0
         }
-        return Pair(hour.coerceIn(0, 23), minute.coerceIn(0, 59))
+
+        val ambiguous = !isPm && !isAm && rawHour in 1..12
+        return ParsedTimeDetails(hour.coerceIn(0, 23), minute.coerceIn(0, 59), ambiguous)
     }
 
-    private fun parseDurationSeconds(clean: String): Int {
-        val numMatch = Regex("\\b(\\d{1,4})\\b").find(clean)
+    private fun extractAlarmLabel(raw: String): String? {
+        val m = Regex("(?i)(?:for|labeled|label|called|named|ke liye)\\s+([A-Za-z0-9\\u0900-\\u097F\\s]{2,24})$")
+            .find(raw.trim())
+        val label = m?.groupValues?.getOrNull(1)?.trim() ?: return null
+        val ignored = setOf("morning", "evening", "night", "alarm", "subah", "shaam", "अलार्म")
+        return label.takeIf { it.lowercase(Locale.ROOT) !in ignored }
+    }
+
+    private fun parseDurationSeconds(rawOrClean: String): Int {
+        val normalized = normalizeHindiDigitsAndNumberWords(rawOrClean)
+        val numMatch = Regex("\\b(\\d{1,4})\\b").find(normalized)
         val amount = numMatch?.groupValues?.get(1)?.toIntOrNull()?.coerceAtLeast(1) ?: 5
         return when {
-            clean.contains("hour") || clean.contains("hr") || clean.contains("ghanta") ||
-                clean.contains("ghante") || clean.contains("घंटा") || clean.contains("घंटे") -> amount * 3600
-            clean.contains("second") || clean.contains("sec") || clean.contains("सेकंड") -> amount
+            normalized.contains("hour") || normalized.contains("hr") || normalized.contains("ghanta") ||
+                normalized.contains("ghante") || normalized.contains("घंटा") || normalized.contains("घंटे") -> amount * 3600
+            normalized.contains("second") || normalized.contains("sec") || normalized.contains("सेकंड") -> amount
             else -> amount * 60
         }
     }
@@ -1597,8 +1696,9 @@ object AssistantIntentRouter {
         val hasReminderKeyword = clean.contains("remind") || clean.contains("reminder") ||
             clean.contains("yaad dila") || clean.contains("रिमाइंडर") || clean.contains("याद दिला")
         if (hasReminderKeyword) {
+            val normalizedForTime = normalizeHindiDigitsAndNumberWords(raw)
             val delayRegex = Regex("(?:in|after)\\s+(\\d{1,4})\\s*(?:min|mins|minute|minutes|hr|hour|hours)|(\\d{1,4})\\s*(?:minute|min|ghante|मिनट|घंटे)\\s*(?:baad|ke baad|बाद)")
-            val delayMatch = delayRegex.find(clean)
+            val delayMatch = delayRegex.find(normalizedForTime)
             var delayMinutes: Int? = null
             if (delayMatch != null) {
                 val num = (delayMatch.groupValues[1].ifBlank { delayMatch.groupValues[2] }).toIntOrNull()
@@ -1612,16 +1712,47 @@ object AssistantIntentRouter {
                 }
             }
 
+            var triggerAtMillis: Long? = null
+            if (delayMinutes == null) {
+                val parsedClock = parseAlarmTimeDetails(raw)
+                if (parsedClock != null && (normalizedForTime.contains("baje") || normalizedForTime.contains("बजे") ||
+                        normalizedForTime.contains("at ") || Regex("\\b\\d{1,2}\\s*[:.]\\s*\\d{1,2}\\b").containsMatchIn(normalizedForTime) ||
+                        Regex("\\b(?:am|pm)\\b").containsMatchIn(normalizedForTime) ||
+                        normalizedForTime.contains("subah") || normalizedForTime.contains("shaam") || normalizedForTime.contains("raat") ||
+                        normalizedForTime.contains("सुबह") || normalizedForTime.contains("शाम") || normalizedForTime.contains("रात"))
+                ) {
+                    val now = System.currentTimeMillis()
+                    val cal = java.util.Calendar.getInstance().apply {
+                        timeInMillis = now
+                        set(java.util.Calendar.HOUR_OF_DAY, parsedClock.hour)
+                        set(java.util.Calendar.MINUTE, parsedClock.minute)
+                        set(java.util.Calendar.SECOND, 0)
+                        set(java.util.Calendar.MILLISECOND, 0)
+                    }
+                    if (normalizedForTime.contains("kal") || normalizedForTime.contains("tomorrow") || normalizedForTime.contains("कल")) {
+                        cal.add(java.util.Calendar.DAY_OF_YEAR, 1)
+                    } else if (cal.timeInMillis <= now) {
+                        cal.add(java.util.Calendar.DAY_OF_YEAR, 1)
+                    }
+                    triggerAtMillis = cal.timeInMillis
+                }
+            }
+
             var title = clean
                 .replace(delayRegex, " ")
-                .replace(Regex("\\b(?:remind me to|remind me|set a reminder to|set a reminder for|set reminder to|set reminder|reminder laga do|reminder lagao|reminder set karo|yaad dilana|yaad dila dena|mujhe)\\b"), " ")
-                .replace(Regex("(?:रिमाइंडर लगाओ|रिमाइंडर सेट करो|मुझे|याद दिलाना|याद दिला देना|याद दिला दो|को|का)"), " ")
+                .replace(Regex("\\b(?:remind me to|remind me|set a reminder to|set a reminder for|set reminder to|set reminder|reminder laga do|reminder lagao|reminder set karo|yaad dilana|yaad dila dena|mujhe|baje|subah|shaam|raat|kal|tomorrow|at|am|pm)\\b"), " ")
+                .replace(Regex("(?:रिमाइंडर लगाओ|रिमाइंडर सेट करो|मुझे|याद दिलाना|याद दिला देना|याद दिला दो|को|का|बजे|सुबह|शाम|रात|कल)"), " ")
+                .replace(Regex("\\b\\d{1,2}(?:[:.]\\d{1,2})?\\b"), " ")
                 .replace(Regex("\\s+"), " ")
                 .trim()
             if (title.isBlank()) {
                 title = raw.trim()
             }
-            val meta = if (delayMinutes != null) "delay:$delayMinutes" else "delay:15"
+            val meta = when {
+                delayMinutes != null -> "delay:$delayMinutes"
+                triggerAtMillis != null -> "time:$triggerAtMillis"
+                else -> "NEEDS_TIME"
+            }
             return SemanticIntentResult(
                 intent = AssistantIntent.SET_REMINDER,
                 explicitAction = true,
@@ -1633,6 +1764,76 @@ object AssistantIntentRouter {
         }
 
         return null
+    }
+
+    private fun matchMemoryCommands(clean: String, raw: String): SemanticIntentResult? {
+        val recallPhrases = listOf(
+            "kal humne kya baat ki", "kal kya baat hui", "pichli baar humne kya baat ki", "pichli baar kya baat hui",
+            "maine kya bataya tha", "maine tumhe kya bataya tha", "what did we talk about", "what did i tell you",
+            "tumhe mere baare me kya", "mere baare mein kya yaad", "mere baare me kya yaad",
+            "saved memories", "meri saved memory", "kya kya yaad hai", "remember what i told",
+            "कल हमने क्या बात की", "कल क्या बात हुई", "पिछली बार हमने क्या बात की",
+            "मैंने क्या बताया था", "तुम्हें मेरे बारे में क्या याद है", "क्या क्या याद है"
+        )
+        if (recallPhrases.any { clean.contains(it) }) {
+            val timeHint = when {
+                clean.contains("kal") || clean.contains("yesterday") || clean.contains("कल") -> "yesterday"
+                clean.contains("aaj") || clean.contains("today") || clean.contains("आज") -> "today"
+                clean.contains("week") || clean.contains("hafte") || clean.contains("हफ्ते") -> "week"
+                else -> ""
+            }
+            return SemanticIntentResult(
+                intent = AssistantIntent.RECALL_MEMORY,
+                explicitAction = true,
+                target = raw.trim(),
+                secondaryData = timeHint,
+                confidence = 0.96f,
+                reason = "Explicit memory/history recall question"
+            )
+        }
+
+        val savePatterns = listOf(
+            Regex("^(?:yaad rakhna|yaad rakh lena|yaad rakho|remember that|remember this|remember)(?:\\s+(?:ki|that|:))?\\s+(.+)$"),
+            Regex("^(?:याद रखना|याद रख लेना|याद रखो)(?:\\s+(?:कि|:))?\\s+(.+)$")
+        )
+        for (rx in savePatterns) {
+            rx.find(clean)?.let { m ->
+                val fact = m.groupValues[1].trim()
+                if (fact.length >= 3) {
+                    return SemanticIntentResult(
+                        intent = AssistantIntent.SAVE_MEMORY,
+                        explicitAction = true,
+                        target = fact,
+                        secondaryData = null,
+                        confidence = 0.96f,
+                        reason = "Explicit request to remember a personal fact"
+                    )
+                }
+            }
+        }
+        return null
+    }
+
+    internal fun isInformationalHowOrWhatQuestion(userTranscript: String?): Boolean {
+        if (userTranscript.isNullOrBlank()) return false
+        val lower = Normalizer.normalize(userTranscript.trim(), Normalizer.Form.NFC)
+            .lowercase(Locale.ROOT)
+            .replace(Regex("[^a-z0-9\\u0900-\\u097F\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        val isHowOrDefinition = listOf(
+            "kaise karte", "kaise kare", "kaise set karte", "kaise lagate", "kaise jalate",
+            "kaise bhejte", "kaise chalate", "kya hota hai", "how to ", "how do i ",
+            "how does ", "what is a ", "what is an ", "what is ",
+            "कैसे करते", "कैसे करें", "कैसे सेट करते", "कैसे लगाते", "कैसे जलाते", "कैसे चलाते", "क्या होता है"
+        ).any { lower.contains(it) }
+        if (!isHowOrDefinition) return false
+
+        val isRealDataQuery = listOf(
+            "kya message", "kya aaya", "kya likha", "screen par", "baat ki", "bataya tha",
+            "time kya", "location kya", "battery kitni", "storage kitna"
+        ).any { lower.contains(it) }
+        return !isRealDataQuery
     }
 
     private fun matchRecentCalls(clean: String): SemanticIntentResult? {
@@ -2310,6 +2511,11 @@ object AssistantIntentRouter {
     }
 
     private fun matchMusicVibes(clean: String): SemanticIntentResult? {
+        if (clean.contains("alarm") || clean.contains("timer") || clean.contains("reminder") ||
+            clean.contains("अलार्म") || clean.contains("टाइमर") || clean.contains("रिमाइंडर")
+        ) {
+            return null
+        }
         val ytNorm = normalizeYouTubeText(clean)
         val hasYt = ytNorm.contains("youtube") || Regex("\\byt\\b").containsMatchIn(ytNorm) || ytNorm.contains("यूट्यूब")
         if (hasYt) {

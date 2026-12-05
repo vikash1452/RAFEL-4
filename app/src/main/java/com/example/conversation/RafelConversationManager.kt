@@ -629,6 +629,15 @@ class RafelConversationManager private constructor(private val appContext: Conte
         val classifiedIntent = AssistantIntentRouter.classifyIntent(clean)
         // 1. Check explicit device actions (call, open app, alarm, WhatsApp, etc.)
         if (toolEngine != null && isActionIntent(classifiedIntent.intent)) {
+            buildClarificationPrompt(classifiedIntent)?.let { clarify ->
+                startNewAssistantVoiceTurn()
+                addRafelVoiceMessage(clarify)
+                return VoiceFallbackReplyResult(
+                    spokenText = clarify,
+                    source = "DEVICE_TOOL_CLARIFICATION",
+                    isError = false
+                )
+            }
             val mapped = mapIntentToTool(classifiedIntent)
             if (mapped != null) {
                 val (toolName, toolArgs) = mapped
@@ -639,8 +648,8 @@ class RafelConversationManager private constructor(private val appContext: Conte
                 )
                 val safetyDecision = ToolSafetyGate.evaluate(toolName, toolArgs, turnContext)
                 val response = if (safetyDecision.allowed) {
-                    val execResult = toolEngine.execute(toolName, toolArgs, turnContext)
-                    formatToolConfirmation(classifiedIntent.intent, classifiedIntent.target, execResult)
+                    val actionResult = toolEngine.executeStructured(toolName, toolArgs, turnContext)
+                    formatToolConfirmation(classifiedIntent.intent, classifiedIntent.target, actionResult.rawOutput, actionResult)
                 } else {
                     safetyDecision.reason.ifBlank { "Iski permission required hai." }
                 }
@@ -779,11 +788,33 @@ class RafelConversationManager private constructor(private val appContext: Conte
         }
     }
 
+    private fun buildClarificationPrompt(intentResult: SemanticIntentResult): String? {
+        return when (intentResult.intent) {
+            AssistantIntent.SET_ALARM -> when {
+                intentResult.target == "NEEDS_TIME" ->
+                    "Kitne baje ka alarm lagana hai? (Jaise: subah 6:30 baje)"
+                intentResult.secondaryData == "AMBIGUOUS_PERIOD" ->
+                    "Kya aap ${intentResult.target} AM (subah) ya ${intentResult.target} PM (shaam/raat) ke liye alarm set karna chahte hain?"
+                else -> null
+            }
+            AssistantIntent.SET_REMINDER -> if (intentResult.secondaryData == "NEEDS_TIME") {
+                "Is reminder ko kis samay ya kitne minute baad set karna hai?"
+            } else {
+                null
+            }
+            else -> null
+        }
+    }
+
     private suspend fun handleChatToolAction(
         transcript: String,
         intentResult: SemanticIntentResult,
         toolEngine: ToolExecutionEngine
     ): Boolean {
+        buildClarificationPrompt(intentResult)?.let { clarify ->
+            addRafelTextMessage(clarify)
+            return true
+        }
         val (toolName, toolArgs) = mapIntentToTool(intentResult) ?: return false
 
         val turnContext = UserTurnContext(
@@ -865,7 +896,8 @@ class RafelConversationManager private constructor(private val appContext: Conte
             return true
         }
 
-        val execResult = toolEngine.execute(toolName, toolArgs, turnContext)
+        val actionResult = toolEngine.executeStructured(toolName, toolArgs, turnContext)
+        val execResult = actionResult.rawOutput
 
         // Clipboard Smart Transform (Translate / Formal Email) when requested in Chat Mode
         if (intentResult.intent == AssistantIntent.READ_CLIPBOARD &&
@@ -898,7 +930,7 @@ class RafelConversationManager private constructor(private val appContext: Conte
             }
         }
 
-        val friendlyResponse = formatToolConfirmation(intentResult.intent, intentResult.target, execResult)
+        val friendlyResponse = formatToolConfirmation(intentResult.intent, intentResult.target, execResult, actionResult)
         addRafelTextMessage(friendlyResponse)
         return true
     }
@@ -978,7 +1010,9 @@ class RafelConversationManager private constructor(private val appContext: Conte
             AssistantIntent.TRIGGER_SOS,
             AssistantIntent.CONNECT_COMPOSIO_APP,
             AssistantIntent.LIST_COMPOSIO_APPS,
-            AssistantIntent.EXECUTE_COMPOSIO_ACTION -> true
+            AssistantIntent.EXECUTE_COMPOSIO_ACTION,
+            AssistantIntent.SAVE_MEMORY,
+            AssistantIntent.RECALL_MEMORY -> true
             else -> false
         }
     }
@@ -1058,7 +1092,12 @@ class RafelConversationManager private constructor(private val appContext: Conte
                 when (intentResult.target) {
                     "torch_on" -> Pair("toggleTorch", buildJsonObject { put("state", "on") })
                     "torch_off" -> Pair("toggleTorch", buildJsonObject { put("state", "off") })
+                    "torch_toggle" -> Pair("toggleTorch", buildJsonObject { put("state", "toggle") })
                     "volume" -> Pair("adjustVolume", buildJsonObject { put("direction", intentResult.secondaryData ?: "up") })
+                    "volume_percent" -> {
+                        val pct = intentResult.secondaryData?.toIntOrNull()?.coerceIn(0, 100) ?: 50
+                        Pair("setVolumePercent", buildJsonObject { put("percent", pct) })
+                    }
                     "brightness" -> {
                         val level = intentResult.secondaryData?.toIntOrNull()?.coerceIn(0, 100) ?: 50
                         Pair("setBrightness", buildJsonObject { put("level", level) })
@@ -1331,6 +1370,16 @@ class RafelConversationManager private constructor(private val appContext: Conte
                     if (!argsJson.isNullOrBlank()) put("argumentsJson", argsJson)
                 })
             }
+            AssistantIntent.SAVE_MEMORY -> {
+                val fact = intentResult.target ?: return null
+                Pair("saveMemory", buildJsonObject { put("fact", fact) })
+            }
+            AssistantIntent.RECALL_MEMORY -> {
+                Pair("recallMemory", buildJsonObject {
+                    if (!intentResult.target.isNullOrBlank()) put("query", intentResult.target)
+                    if (!intentResult.secondaryData.isNullOrBlank()) put("timePeriod", intentResult.secondaryData)
+                })
+            }
             else -> null
         }
     }
@@ -1405,83 +1454,35 @@ class RafelConversationManager private constructor(private val appContext: Conte
         }
     }
 
-    private fun formatToolConfirmation(intent: AssistantIntent, target: String?, execResult: String): String {
+    private fun formatToolConfirmation(
+        intent: AssistantIntent,
+        target: String?,
+        execResult: String,
+        actionResult: com.example.tools.ActionResult? = null
+    ): String {
+        val structured = actionResult ?: com.example.tools.ActionResult.fromRawOutput(intent.name, execResult)
+        if (structured.status != com.example.tools.ActionStatus.SUCCESS) {
+            return structured.toUserFacingMessage()
+        }
         return when (intent) {
-            AssistantIntent.OPEN_APP -> "Okay, ${target ?: "app"} open kar rahi hoon."
-            AssistantIntent.CALL_CONTACT -> "${target ?: "Contact"} ko call mila rahi hoon."
-            AssistantIntent.SEND_WHATSAPP -> when {
-                execResult.startsWith("SUCCESS: Message sent on WhatsApp") ->
-                    execResult.removePrefix("SUCCESS: ")
-                execResult.startsWith("NOT_INSTALLED:") ||
-                    execResult.startsWith("NOT_FOUND:") ||
-                    execResult.startsWith("PERMISSION_DENIED:") ||
-                    execResult.startsWith("AMBIGUOUS:") ||
-                    execResult.startsWith("ERROR:") ->
-                    execResult.substringAfter(": ").ifBlank { execResult }
-                execResult.contains("draft", ignoreCase = true) ->
-                    execResult.removePrefix("SUCCESS: ")
-                else -> "WhatsApp chat opened with message draft—tap Send to deliver."
-            }
-            AssistantIntent.SEND_SMS -> "SMS draft ready kar diya hai."
-            AssistantIntent.COMPOSE_MESSAGE -> execResult.removePrefix("SUCCESS: ").removePrefix("LIMITATION: ")
-            AssistantIntent.READ_MESSAGES,
-            AssistantIntent.EXPLAIN_MESSAGE,
-            AssistantIntent.CLEAR_MESSAGE_CACHE,
-            AssistantIntent.DEVICE_CONTROL,
+            AssistantIntent.OPEN_APP -> structured.toUserFacingMessage()
+            AssistantIntent.CALL_CONTACT,
+            AssistantIntent.SEND_WHATSAPP,
+            AssistantIntent.SEND_SMS,
+            AssistantIntent.COMPOSE_MESSAGE,
+            AssistantIntent.SAVE_MEMORY,
+            AssistantIntent.RECALL_MEMORY,
             AssistantIntent.SET_ALARM,
             AssistantIntent.SET_TIMER,
             AssistantIntent.TOGGLE_SETTING,
-            AssistantIntent.MEDIA_CONTROL,
-            AssistantIntent.DEVICE_STATUS,
-            AssistantIntent.SAVE_NOTE,
-            AssistantIntent.GET_NOTES,
-            AssistantIntent.SET_REMINDER,
-            AssistantIntent.READ_SCREEN_TEXT,
-            AssistantIntent.ACCESSIBILITY_GESTURE,
-            AssistantIntent.RECENT_CALLS,
-            AssistantIntent.DESCRIBE_SCREEN,
-            AssistantIntent.STOP_SCREEN_SHARE,
-            AssistantIntent.CONFIRM_ACTION,
-            AssistantIntent.CANCEL_ACTION,
-            AssistantIntent.START_CAMERA_VISION,
-            AssistantIntent.STOP_CAMERA_VISION,
-            AssistantIntent.CAMERA_SNAPSHOT,
-            AssistantIntent.ANNOUNCE_INCOMING_CALL,
-            AssistantIntent.INCOMING_CALL_ACTION,
-            AssistantIntent.SET_DRIVING_MODE,
-            AssistantIntent.RUN_ROUTINE,
-            AssistantIntent.DAILY_BRIEFING,
-            AssistantIntent.DEEP_LINK_ACTION,
-            AssistantIntent.WRITE_CLIPBOARD,
-            AssistantIntent.LOG_EXPENSE,
-            AssistantIntent.EXPENSE_SUMMARY,
-            AssistantIntent.SAVE_USER_RULE,
-            AssistantIntent.LIST_USER_RULES,
-            AssistantIntent.DELETE_USER_RULE,
-            AssistantIntent.RUN_MACRO,
-            AssistantIntent.SCAN_QR_BARCODE,
-            AssistantIntent.FLIP_CAMERA,
-            AssistantIntent.PLAY_MUSIC_VIBE,
-            AssistantIntent.SHOW_WHITEBOARD,
-            AssistantIntent.SCHEDULE_DAILY_TASK,
-            AssistantIntent.OPEN_IN_BROWSER,
-            AssistantIntent.CONFIGURE_AUTO_REPLY,
-            AssistantIntent.SUMMARIZE_GROUP_MESSAGES,
-            AssistantIntent.TRIGGER_SOS,
-            AssistantIntent.CONNECT_COMPOSIO_APP,
-            AssistantIntent.LIST_COMPOSIO_APPS,
-            AssistantIntent.EXECUTE_COMPOSIO_ACTION -> execResult.removePrefix("SUCCESS: ")
+            AssistantIntent.DEVICE_CONTROL,
+            AssistantIntent.SET_REMINDER -> structured.toUserFacingMessage()
             AssistantIntent.READ_CLIPBOARD -> execResult
                 .removePrefix("CLIPBOARD_TEXT: ")
                 .removePrefix("CLIPBOARD_EMPTY: ")
                 .removePrefix("CLIPBOARD_RESTRICTED: ")
-            AssistantIntent.SEND_EMAIL -> "Email draft open kar diya."
-            AssistantIntent.SEARCH_YOUTUBE -> when {
-                execResult.startsWith("ERROR:") -> execResult.removePrefix("ERROR: ")
-                execResult.startsWith("SUCCESS:") -> execResult.removePrefix("SUCCESS: ")
-                else -> "YouTube par '${target ?: ""}' search khol diya hai."
-            }
-            else -> "Ho gaya!"
+            AssistantIntent.SEARCH_YOUTUBE -> structured.toUserFacingMessage()
+            else -> structured.toUserFacingMessage()
         }
     }
 

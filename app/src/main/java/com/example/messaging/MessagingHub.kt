@@ -46,18 +46,23 @@ class MessagingHub(private val context: Context) {
                     Manifest.permission.READ_CONTACTS
                 ) == PackageManager.PERMISSION_GRANTED
 
-                if (hasContactsPermission) {
-                    val matches = phoneManager.findContacts(effectiveRecipientName)
-                    if (matches.isEmpty()) {
-                        return@withContext "NOT_FOUND: '${effectiveRecipientName}' naam ka koi contact nahi mila. Please naam ya spelling check karein."
-                    }
-                    if (matches.size > 1) {
-                        val summary = matches.take(3).joinToString("; ") { "${it.first} (${it.second})" }
-                        return@withContext "AMBIGUOUS: '${effectiveRecipientName}' ke ${matches.size} contacts mile: $summary. Aap kisse message bhejna chahte hain?"
-                    }
-                    effectiveRecipientName = matches.first().first
-                    resolvedPhone = matches.first().second
+                if (!hasContactsPermission) {
+                    return@withContext "PERMISSION_DENIED: READ_CONTACTS permission zaroori hai '${effectiveRecipientName}' ka contact number dhundhne ke liye."
                 }
+                val matches = phoneManager.findContacts(effectiveRecipientName)
+                if (matches.isEmpty()) {
+                    return@withContext "NOT_FOUND: '${effectiveRecipientName}' naam ka koi contact nahi mila. Please naam ya spelling check karein."
+                }
+                if (matches.size > 1) {
+                    val summary = matches.take(3).joinToString("; ") { pair ->
+                        val cleanNum = pair.second.replace(Regex("[^0-9+]"), "")
+                        val masked = if (cleanNum.length > 4) "***${cleanNum.takeLast(4)}" else "***"
+                        "${pair.first} ($masked)"
+                    }
+                    return@withContext "AMBIGUOUS: '${effectiveRecipientName}' ke ${matches.size} contacts mile: $summary. Aap kisse message bhejna chahte hain?"
+                }
+                effectiveRecipientName = matches.first().first
+                resolvedPhone = matches.first().second
             }
         }
 

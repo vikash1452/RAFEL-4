@@ -30,6 +30,27 @@ open class ToolExecutionEngine(private val context: Context) {
     val composioManager = com.example.composio.ComposioManager.getInstance(context)
     private val activityHistory = com.example.memory.ActivityHistoryManager.getInstance(context)
 
+    private val memoryManager = com.example.memory.MemoryManager.getInstance(context)
+
+    open suspend fun executeStructured(
+        name: String,
+        args: JsonObject,
+        turnContext: UserTurnContext?
+    ): ActionResult {
+        val raw = execute(name, args, turnContext)
+        val parsed = ActionResult.fromRawOutput(name, raw)
+        val pendingId = if (parsed.status == ActionStatus.NEEDS_CONFIRMATION) {
+            PhoneControlManager.pendingActionFlow.value?.id
+        } else null
+        val balDetail = if (PhoneControlManager.lastLaunchBalRestricted) {
+            "BAL_RESTRICTED: Enable Rafel Accessibility Service for background launches"
+        } else null
+        return parsed.copy(
+            confirmationId = pendingId,
+            verificationDetail = balDetail
+        )
+    }
+
     open suspend fun execute(
         name: String,
         args: JsonObject,
@@ -97,11 +118,14 @@ open class ToolExecutionEngine(private val context: Context) {
                     phoneControl.requestSendSms(contactName, message, confirmed)
                 }
                 "sendWhatsAppMessage" -> {
-                    val contactName = args["contactName"]?.jsonPrimitive?.content ?: return@withContext "Error: Missing contactName"
+                    val contactName = args["contactName"]?.jsonPrimitive?.content
+                        ?: args["recipient"]?.jsonPrimitive?.content
+                        ?: return@withContext "Error: Missing contactName"
                     val message = args["message"]?.jsonPrimitive?.content ?: ""
                     val sendNow = args["sendNow"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: false
-                    android.util.Log.i("RAFEL_MESSAGE_TRACE", "Stage 3 parsed WhatsApp: contactName length=${contactName.length}, messageLen=${message.length}, sendNow=$sendNow")
-                    phoneControl.openWhatsAppChat(contactName, message, sendNow)
+                    val confirmed = args["confirmed"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: false
+                    android.util.Log.i("RAFEL_MESSAGE_TRACE", "Stage 3 parsed WhatsApp: contactName length=${contactName.length}, messageLen=${message.length}, sendNow=$sendNow, confirmed=$confirmed")
+                    phoneControl.openWhatsAppChat(contactName, message, sendNow, confirmed)
                 }
                 "composeMessage" -> {
                     val platform = args["platform"]?.jsonPrimitive?.content ?: "WhatsApp"
@@ -215,20 +239,18 @@ open class ToolExecutionEngine(private val context: Context) {
                     phoneControl.searchYouTube(query)
                 }
                 "toggleTorch" -> {
-                    val state = args["state"]?.jsonPrimitive?.content ?: "on"
-                    try {
-                        val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
-                        val cameraId = cameraManager.cameraIdList[0]
-                        cameraManager.setTorchMode(cameraId, state.lowercase() == "on")
-                        "Torch turned $state."
-                    } catch (e: Exception) {
-                        "Torch unavailable: ${e.message}"
-                    }
+                    val state = args["state"]?.jsonPrimitive?.content
+                        ?: args["mode"]?.jsonPrimitive?.content
+                        ?: "toggle"
+                    phoneControl.controlFlashlight(state)
                 }
                 "setAlarm" -> {
                     val hour = args["hour"]?.jsonPrimitive?.intOrNull
-                        ?: return@withContext "Error: Missing alarm hour (0-23)"
+                        ?: return@withContext "ERROR: Alarm ka samay clear nahi hai. Kripya sahi ghanta (0-23) aur minute batayein."
                     val minute = args["minute"]?.jsonPrimitive?.intOrNull ?: 0
+                    if (hour !in 0..23 || minute !in 0..59) {
+                        return@withContext "ERROR: Invalid alarm time ($hour:$minute). Hour 0-23 aur minute 0-59 ke beech hona chahiye."
+                    }
                     val label = args["label"]?.jsonPrimitive?.content
                     val days = args["days"]?.jsonArray?.mapNotNull { it.jsonPrimitive.intOrNull }
                     phoneControl.setAlarm(hour, minute, label, days)
@@ -475,6 +497,22 @@ open class ToolExecutionEngine(private val context: Context) {
                     val toolSlug = args["toolSlug"]?.jsonPrimitive?.content?.trim().orEmpty()
                     val argumentsJson = args["argumentsJson"]?.jsonPrimitive?.content
                     composioManager.executeAction(appName, toolSlug, argumentsJson)
+                }
+                "saveMemory" -> {
+                    val fact = args["fact"]?.jsonPrimitive?.content
+                        ?: args["value"]?.jsonPrimitive?.content
+                        ?: turnContext?.transcript
+                        ?: return@withContext "ERROR: Yaad rakhne ke liye kya save karna hai, woh batayein."
+                    val key = args["key"]?.jsonPrimitive?.content
+                    val category = args["category"]?.jsonPrimitive?.content ?: "user_fact"
+                    memoryManager.saveExplicitMemory(fact = fact, keyHint = key, category = category)
+                }
+                "recallMemory" -> {
+                    val query = args["query"]?.jsonPrimitive?.content
+                        ?: turnContext?.transcript
+                        ?: ""
+                    val timePeriod = args["timePeriod"]?.jsonPrimitive?.content
+                    memoryManager.recallMemoryAndHistory(query = query, timePeriodHint = timePeriod)
                 }
                 else -> "Error: Tool $name not found."
             }

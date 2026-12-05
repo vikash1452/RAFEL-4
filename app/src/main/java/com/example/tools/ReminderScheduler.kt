@@ -58,7 +58,7 @@ class ReminderScheduler(private val context: Context) {
         val resolvedTriggerMs = when {
             triggerAtMillis != null && triggerAtMillis > now -> triggerAtMillis
             delayMinutes != null && delayMinutes > 0 -> now + (delayMinutes * 60_000L)
-            else -> now + (15 * 60_000L)
+            else -> return "NEEDS_CLARIFICATION: '$cleanTitle' ka reminder kis samay ya kitne minute baad set karna hai?"
         }
 
         val entity = memoryManager.saveReminder(cleanTitle, resolvedTriggerMs)
@@ -122,9 +122,20 @@ class ReminderScheduler(private val context: Context) {
             }
         }
 
+        val notifNote = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                appContext,
+                android.Manifest.permission.POST_NOTIFICATIONS
+            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            " (Notifications permission missing — alert dikhane ke liye permission dein)"
+        } else {
+            ""
+        }
+
         val timeFormatted = SimpleDateFormat("hh:mm a, dd MMM", Locale.getDefault())
             .format(Date(resolvedTriggerMs))
-        return "SUCCESS: Reminder set for $timeFormatted: \"$cleanTitle\"$schedulingNote."
+        return "SUCCESS: Reminder set for $timeFormatted: \"$cleanTitle\"$schedulingNote.$notifNote"
     }
 
     suspend fun scheduleRecurringTask(

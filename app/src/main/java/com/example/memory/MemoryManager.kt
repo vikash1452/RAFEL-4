@@ -52,12 +52,13 @@ class MemoryManager private constructor(context: Context) {
         if (clean.length < 4) return
         val lower = clean.lowercase(Locale.ROOT)
 
-        // 1. Extract User Name ("Mera naam X hai", "My name is X", "Mujhe X bulao")
+        // 1. Extract User Name ("Mera naam X hai", "My name is X", "Mujhe X bulao", "मेरा नाम X है")
         val nameRegexes = listOf(
             Regex("(?i)\\bmera naam\\s+([A-Za-z\\u0900-\\u097F]{2,20})(?:\\s+hai)?\\b"),
-            Regex("(?i)\\bmy name is\\s+([A-Za-z]{2,20})\\b"),
-            Regex("(?i)\\bmujhe\\s+([A-Za-z]{2,20})\\s+bulao\\b"),
-            Regex("(?i)\\bcall me\\s+([A-Za-z]{2,20})\\b")
+            Regex("मेरा\\s+नाम\\s+([\\u0900-\\u097FA-Za-z]{2,20})(?:\\s+है)?"),
+            Regex("(?i)\\bmy name is\\s+([A-Za-z\\u0900-\\u097F]{2,20})\\b"),
+            Regex("(?i)\\bmujhe\\s+([A-Za-z\\u0900-\\u097F]{2,20})\\s+bulao\\b"),
+            Regex("(?i)\\bcall me\\s+([A-Za-z\\u0900-\\u097F]{2,20})\\b")
         )
         for (regex in nameRegexes) {
             val match = regex.find(clean)
@@ -65,7 +66,8 @@ class MemoryManager private constructor(context: Context) {
                 val rawName = match.groupValues[1].trim()
                 val ignored = setOf(
                     "kya", "nahi", "nhi", "toh", "bhi", "what", "yaad", "pata",
-                    "maloom", "batao", "bata", "hai", "tha", "mat", "bhool"
+                    "maloom", "batao", "bata", "hai", "tha", "mat", "bhool",
+                    "क्या", "नहीं", "तो", "भी", "याद", "पता", "बताओ", "है", "था"
                 )
                 if (rawName.lowercase(Locale.ROOT) !in ignored && !clean.endsWith("?")) {
                     val formattedName = rawName.replaceFirstChar { it.uppercase() }
@@ -75,9 +77,10 @@ class MemoryManager private constructor(context: Context) {
             }
         }
 
-        // 2. Extract City / Location ("Main Delhi mein rehta hu", "I live in Mumbai")
+        // 2. Extract City / Location ("Main Delhi mein rehta hu", "I live in Mumbai", "मैं दिल्ली में रहता हूँ")
         val cityRegexes = listOf(
-            Regex("(?i)\\bmain\\s+([A-Za-z]{3,20})\\s+mein\\s+reh(?:ta|ti)\\s+(?:hoon|hu)\\b"),
+            Regex("(?i)\\bmain\\s+([A-Za-z\\u0900-\\u097F]{2,24})\\s+mein\\s+reh(?:ta|ti)\\s+(?:hoon|hu)\\b"),
+            Regex("मैं\\s+([\\u0900-\\u097FA-Za-z]{2,24})\\s+में\\s+रह(?:ता|ती)\\s+(?:हूँ|हु)"),
             Regex("(?i)\\bi\\s+(?:live|stay)\\s+in\\s+([A-Za-z]{3,20})\\b"),
             Regex("(?i)\\bi\\s+am\\s+from\\s+([A-Za-z]{3,20})\\b")
         )
@@ -92,10 +95,10 @@ class MemoryManager private constructor(context: Context) {
 
         // 3. Extract Study / Exam / Project / Important Event context
         if (lower.contains("mera exam") || lower.contains("mere exams") || lower.contains("my exam") ||
-            lower.contains("exam hai") || lower.contains("paper hai")
+            lower.contains("exam hai") || lower.contains("paper hai") || lower.contains("मेरा एग्जाम") || lower.contains("परीक्षा")
         ) {
             saveFact("upcoming_event", clean, "study_work")
-        } else if (lower.contains("mera interview") || lower.contains("my interview") || lower.contains("interview hai")) {
+        } else if (lower.contains("mera interview") || lower.contains("my interview") || lower.contains("interview hai") || lower.contains("मेरा इंटरव्यू")) {
             saveFact("upcoming_event", clean, "study_work")
         } else if (lower.contains("mera project") || lower.contains("my project") ||
             lower.contains("project deadline") || lower.contains("project submission") ||
@@ -109,9 +112,10 @@ class MemoryManager private constructor(context: Context) {
             saveFact("upcoming_event", clean, "study_work")
         }
 
-        // 4. Extract Preferences ("Mujhe X pasand hai", "I love X", "Mera favorite X hai")
+        // 4. Extract Preferences ("Mujhe X pasand hai", "I love X", "Mera favorite X hai", "मुझे X पसंद है")
         val prefRegexes = listOf(
             Regex("(?i)\\bmujhe\\s+(.{3,35}?)\\s+(?:bahut\\s+)?pasand\\s+hai\\b"),
+            Regex("मुझे\\s+(.{2,35}?)\\s+(?:बहुत\\s+)?पसंद\\s+है"),
             Regex("(?i)\\bi\\s+(?:really\\s+)?love\\s+(.{3,35})\\b"),
             Regex("(?i)\\bmera\\s+fav(?:ourite|orite)\\s+(.{3,35})\\s+hai\\b")
         )
@@ -151,6 +155,186 @@ class MemoryManager private constructor(context: Context) {
         }
     }
 
+    suspend fun saveFactSync(key: String, value: String, category: String = "general"): Boolean {
+        val cleanKey = key.trim()
+        val cleanVal = value.trim()
+        if (cleanKey.isBlank() || cleanVal.isBlank()) return false
+
+        val entity = UserMemoryEntity(
+            key = cleanKey,
+            value = cleanVal,
+            category = category,
+            updatedAt = System.currentTimeMillis()
+        )
+        memoryCache[cleanKey] = entity
+        return try {
+            val existing = memoryDao.getMemoryByKey(cleanKey)
+            if (existing != null) {
+                memoryDao.saveMemory(entity.copy(id = existing.id))
+            } else {
+                memoryDao.saveMemory(entity)
+            }
+            true
+        } catch (e: Exception) {
+            RafelLogger.logError("Failed to persist memory synchronously key=$cleanKey", e)
+            false
+        }
+    }
+
+    suspend fun saveExplicitMemory(
+        fact: String,
+        keyHint: String? = null,
+        category: String? = null
+    ): String {
+        val cleanFact = fact.trim()
+        if (cleanFact.isBlank()) {
+            return "ERROR: Yaad rakhne ke liye kya save karna hai, woh batayein."
+        }
+        observeUserUtterance(cleanFact)
+        val slug = cleanFact.lowercase(Locale.ROOT)
+            .replace(Regex("[^a-z0-9\\u0900-\\u097f]+"), "_")
+            .trim('_')
+            .take(28)
+            .ifBlank { "fact" }
+        val resolvedKey = keyHint?.trim()?.takeIf { it.isNotBlank() }
+            ?: "note_${slug}_${System.currentTimeMillis() % 100000}"
+        val resolvedCategory = category?.trim()?.takeIf { it.isNotBlank() } ?: "user_fact"
+        val persisted = saveFactSync(resolvedKey, cleanFact, resolvedCategory)
+        return if (persisted) {
+            "SUCCESS: Yaad rakh liya ($resolvedKey): \"$cleanFact\""
+        } else {
+            "ERROR: Memory database mein save nahi ho paayi."
+        }
+    }
+
+    suspend fun recallMemoryAndHistory(
+        query: String? = null,
+        timePeriodHint: String? = null
+    ): String {
+        val dbMemories = try {
+            memoryDao.getAllMemories().also { list ->
+                list.forEach { memoryCache[it.key] = it }
+            }
+        } catch (e: Exception) {
+            RafelLogger.logError("Failed reading memories from Room", e)
+            emptyList()
+        }
+        val allMemories = (dbMemories + memoryCache.values)
+            .distinctBy { it.key }
+            .sortedByDescending { it.updatedAt }
+
+        val combinedHint = listOfNotNull(timePeriodHint, query).joinToString(" ").lowercase(Locale.ROOT)
+        val now = System.currentTimeMillis()
+        val cal = java.util.Calendar.getInstance()
+
+        val timeWindow: Pair<Long, Long>? = when {
+            combinedHint.contains("yesterday") || combinedHint.contains("kal ") ||
+                combinedHint == "kal" || combinedHint.contains("बीते कल") || combinedHint.contains("कल ") -> {
+                val endCal = (cal.clone() as java.util.Calendar).apply {
+                    set(java.util.Calendar.HOUR_OF_DAY, 0)
+                    set(java.util.Calendar.MINUTE, 0)
+                    set(java.util.Calendar.SECOND, 0)
+                    set(java.util.Calendar.MILLISECOND, 0)
+                }
+                val startCal = (endCal.clone() as java.util.Calendar).apply {
+                    add(java.util.Calendar.DAY_OF_YEAR, -1)
+                }
+                Pair(startCal.timeInMillis, endCal.timeInMillis - 1L)
+            }
+            combinedHint.contains("today") || combinedHint.contains("aaj") || combinedHint.contains("आज") -> {
+                val startCal = (cal.clone() as java.util.Calendar).apply {
+                    set(java.util.Calendar.HOUR_OF_DAY, 0)
+                    set(java.util.Calendar.MINUTE, 0)
+                    set(java.util.Calendar.SECOND, 0)
+                    set(java.util.Calendar.MILLISECOND, 0)
+                }
+                Pair(startCal.timeInMillis, now)
+            }
+            combinedHint.contains("week") || combinedHint.contains("hafte") || combinedHint.contains("हफ्ते") -> {
+                Pair(now - 7L * 24L * 60L * 60L * 1000L, now)
+            }
+            else -> null
+        }
+
+        val cleanQuery = query?.trim().orEmpty()
+        val stopwords = setOf(
+            "kal", "aaj", "humne", "kya", "baat", "ki", "thi", "maine", "bataya", "tha",
+            "tumhe", "mere", "baare", "me", "mein", "yaad", "hai", "kuch", "sab", "recent",
+            "history", "memory", "memories", "what", "did", "we", "talk", "about", "told",
+            "you", "remember", "last", "time", "pichli", "baar", "yesterday", "today",
+            "कल", "आज", "हमने", "क्या", "बात", "की", "थी", "मैंने", "बताया", "था", "याद", "है"
+        )
+        val keywords = cleanQuery.lowercase(Locale.ROOT)
+            .replace(Regex("[^a-z0-9\\u0900-\\u097f\\s]"), " ")
+            .split(Regex("\\s+"))
+            .filter { it.length >= 3 && it !in stopwords }
+
+        val matchedMemories = if (keywords.isEmpty()) {
+            allMemories.take(10)
+        } else {
+            val filtered = allMemories.filter { mem ->
+                val haystack = "${mem.key} ${mem.value} ${mem.category}".lowercase(Locale.ROOT)
+                keywords.any { haystack.contains(it) }
+            }
+            if (filtered.isNotEmpty()) filtered.take(10) else allMemories.take(6)
+        }
+
+        val turns: List<ConversationTurnEntity> = try {
+            when {
+                timeWindow != null -> memoryDao.getTurnsInRange(timeWindow.first, timeWindow.second, 30)
+                keywords.isNotEmpty() -> {
+                    val kwMatches = keywords.flatMap { kw -> memoryDao.searchTurns(kw, 12) }
+                        .distinctBy { it.id }
+                        .sortedBy { it.timestamp }
+                    if (kwMatches.isNotEmpty()) kwMatches.takeLast(12) else memoryDao.getRecentTurns(12).reversed()
+                }
+                else -> memoryDao.getRecentTurns(12).reversed()
+            }
+        } catch (e: Exception) {
+            RafelLogger.logError("Failed reading conversation history from Room", e)
+            emptyList()
+        }
+
+        val filteredTurns = if (keywords.isNotEmpty() && timeWindow != null) {
+            val narrow = turns.filter { t -> keywords.any { t.text.lowercase(Locale.ROOT).contains(it) } }
+            if (narrow.isNotEmpty()) narrow else turns
+        } else {
+            turns
+        }
+
+        if (matchedMemories.isEmpty() && filteredTurns.isEmpty()) {
+            val windowLabel = when {
+                timeWindow != null && combinedHint.contains("kal") -> "kal (yesterday)"
+                timeWindow != null && combinedHint.contains("yesterday") -> "yesterday"
+                timeWindow != null -> "specified time period"
+                else -> "abhi tak"
+            }
+            return "EMPTY: Mujhe $windowLabel ke baare me koi saved memory ya conversation history nahi mili."
+        }
+
+        val dateFmt = java.text.SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault())
+        val sb = StringBuilder()
+        sb.append("Saved Memories:\n")
+        if (matchedMemories.isEmpty()) {
+            sb.append("• Koi explicit personal memory abhi save nahi hai.\n")
+        } else {
+            matchedMemories.forEach { mem ->
+                sb.append("• [${mem.category}] ${mem.key}: ${mem.value}\n")
+            }
+        }
+
+        sb.append("\nConversation History:\n")
+        if (filteredTurns.isEmpty()) {
+            sb.append("• Is samay ki koi conversation history recorded nahi hai.")
+        } else {
+            filteredTurns.takeLast(10).forEach { turn ->
+                val who = if (turn.role.equals("user", ignoreCase = true)) "Aap" else "Rafel"
+                sb.append("• (${dateFmt.format(java.util.Date(turn.timestamp))}) $who: ${turn.text.take(160)}\n")
+            }
+        }
+        return sb.toString().trim()
+    }
+
     fun getFactValue(key: String): String? = memoryCache[key]?.value
 
     fun getAllMemoriesMap(): Map<String, String> =
@@ -170,7 +354,8 @@ class MemoryManager private constructor(context: Context) {
                 "identity" -> {
                     combined.contains("naam") || combined.contains("name") ||
                         combined.contains("kaun") || combined.contains("who am i") ||
-                        combined.contains("jaanti ho") || combined.contains("yaad")
+                        combined.contains("jaanti ho") || combined.contains("yaad") ||
+                        combined.contains("नाम") || combined.contains("कौन") || combined.contains("याद")
                 }
                 "location" -> {
                     combined.contains("sheher") || combined.contains("city") ||
@@ -195,7 +380,8 @@ class MemoryManager private constructor(context: Context) {
                 }
                 else -> {
                     val valueWords = entity.value.lowercase(Locale.ROOT).split(Regex("\\s+")).filter { it.length >= 4 }
-                    valueWords.any { combined.contains(it) }
+                    combined.contains("yaad") || combined.contains("remember") ||
+                        combined.contains("याद") || valueWords.any { combined.contains(it) }
                 }
             }
             if (isRelevant) {

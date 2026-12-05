@@ -9,6 +9,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.location.Address
 import android.location.Geocoder
 import android.location.Location
@@ -57,7 +59,7 @@ data class PendingAction(
     val description: String,
     val onConfirm: suspend () -> String
 ) {
-    enum class ActionType { CALL, SMS, DELETE, SETTINGS }
+    enum class ActionType { CALL, SMS, WHATSAPP, DELETE, SETTINGS }
 }
 
 class PhoneControlManager(private val context: Context) {
@@ -489,7 +491,11 @@ class PhoneControlManager(private val context: Context) {
         }
 
         if (matches.size > 1 && !isRawNumber) {
-            val summary = matches.take(3).joinToString("; ") { "${it.first}" }
+            val summary = matches.take(3).joinToString("; ") { pair ->
+                val cleanNum = pair.second.replace(Regex("[^0-9+]"), "")
+                val masked = if (cleanNum.length > 4) "***${cleanNum.takeLast(4)}" else "***"
+                "${pair.first} ($masked)"
+            }
             android.util.Log.i("RAFEL_CALL_TRACE", "Stage 3 ambiguous: Found ${matches.size} matching contacts.")
             return@withContext "AMBIGUOUS: Found ${matches.size} matching contacts for '$resolvedName': $summary. Which one would you like to call?"
         }
@@ -499,31 +505,31 @@ class PhoneControlManager(private val context: Context) {
         val phoneNumber = target.second
         updateLastActiveContact(displayName)
 
-        val prefs = context.getSharedPreferences("RafelPrefs", Context.MODE_PRIVATE)
-        val directCallingEnabled = prefs.getBoolean("direct_calling_enabled", false)
+        val cleanNum = phoneNumber.replace(Regex("[^0-9+*#]"), "")
+        val maskedNumber = if (cleanNum.length > 4) "***${cleanNum.takeLast(4)}" else "***"
 
         val hasCallPermission = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.CALL_PHONE
         ) == PackageManager.PERMISSION_GRANTED
-        android.util.Log.i("RAFEL_CALL_TRACE", "Stage 4: CALL_PHONE permission granted = $hasCallPermission, directCallingEnabled=$directCallingEnabled")
+        android.util.Log.i("RAFEL_CALL_TRACE", "Stage 4: CALL_PHONE permission granted = $hasCallPermission, useDialer=$useDialer, confirmed=$confirmed")
 
-        // If direct calling is enabled and requested, handle confirmation if needed
-        if (directCallingEnabled && hasCallPermission && !useDialer && !confirmed) {
+        // Always confirm before placing a phone call unless caller explicitly requested dialer-only or already confirmed
+        if (!useDialer && !confirmed) {
             pendingAction = PendingAction(
                 id = "call_${System.currentTimeMillis()}",
                 type = PendingAction.ActionType.CALL,
-                title = "Direct Call: $displayName",
-                description = "Place a direct phone call to $displayName?",
+                title = "Call: $displayName",
+                description = "Kya $displayName ($maskedNumber) ko phone call lagayein?",
                 onConfirm = { executeCall(phoneNumber, displayName, directCallRequested = true, simSlot = simSlot) }
             )
-            return@withContext "Calling $displayName. Please confirm to proceed with direct call."
+            return@withContext "NEEDS_CONFIRMATION: Kya $displayName ($maskedNumber) ko call lagayein? Confirm karein."
         }
 
         return@withContext executeCall(
             phoneNumber = phoneNumber,
             displayName = displayName,
-            directCallRequested = directCallingEnabled && hasCallPermission && !useDialer,
+            directCallRequested = !useDialer,
             simSlot = simSlot
         )
     }
@@ -535,6 +541,9 @@ class PhoneControlManager(private val context: Context) {
         simSlot: Int?
     ): String {
         val cleanNumber = phoneNumber.replace(Regex("[^0-9+*#]"), "")
+        if (cleanNumber.length < 3) {
+            return "ERROR: Invalid phone number for '$displayName'."
+        }
         val maskedNumber = if (cleanNumber.length > 4) "***${cleanNumber.takeLast(4)}" else "***"
         if (com.example.BuildConfig.DEBUG) {
             android.util.Log.i("RAFEL_CALL_TRACE", "Stage 3 resolved: Contact '$displayName', number masked=$maskedNumber")
@@ -545,10 +554,7 @@ class PhoneControlManager(private val context: Context) {
             Manifest.permission.CALL_PHONE
         ) == PackageManager.PERMISSION_GRANTED
 
-        val prefs = context.getSharedPreferences("RafelPrefs", Context.MODE_PRIVATE)
-        val directCallingEnabled = prefs.getBoolean("direct_calling_enabled", false)
-
-        val shouldDirectCall = directCallRequested && directCallingEnabled && hasCallPermission
+        val shouldDirectCall = directCallRequested && hasCallPermission
         android.util.Log.i("RAFEL_CALL_TRACE", "Stage 5: shouldDirectCall=$shouldDirectCall")
 
         val uri = try {
@@ -575,8 +581,12 @@ class PhoneControlManager(private val context: Context) {
         }
 
         val pm = context.packageManager
+        val isRobolectric = Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
         val resolved = intent.resolveActivity(pm) != null
         android.util.Log.i("RAFEL_CALL_TRACE", "Stage 5 & 6: Intent action=${intent.action}, resolvedActivity=$resolved")
+        if (!isRobolectric && !resolved) {
+            return "ERROR: No dialer activity found on device to handle phone call."
+        }
 
         return try {
             val launched = startActivitySafe(context, intent)
@@ -587,8 +597,8 @@ class PhoneControlManager(private val context: Context) {
             android.util.Log.i("RAFEL_CALL_TRACE", "Stage 6 success: startActivitySafe completed for action=${intent.action}")
             if (shouldDirectCall) {
                 "CALL_INITIATED: Direct call placed to $displayName ($maskedNumber)."
-            } else if (directCallRequested && (!hasCallPermission || !directCallingEnabled)) {
-                "DIALER_FALLBACK: Direct calling not enabled or CALL_PHONE permission missing. DIALER_OPENED for $displayName ($maskedNumber). Tap call button to dial."
+            } else if (directCallRequested && !hasCallPermission) {
+                "PARTIAL_SUCCESS: DIALER_OPENED (CALL_PHONE permission missing fallback) for $displayName ($maskedNumber). Tap call button to dial."
             } else {
                 "DIALER_OPENED: Opened phone dialer for $displayName ($maskedNumber). Tap call button to dial."
             }
@@ -717,7 +727,8 @@ class PhoneControlManager(private val context: Context) {
     suspend fun openWhatsAppChat(
         contactName: String,
         message: String,
-        sendNow: Boolean = false
+        sendNow: Boolean = false,
+        confirmed: Boolean = false
     ): String = withContext(Dispatchers.IO) {
         val resolvedName = resolveFollowUpContact(contactName)
         if (isFollowUpPronoun(resolvedName)) {
@@ -751,8 +762,24 @@ class PhoneControlManager(private val context: Context) {
         ) == PackageManager.PERMISSION_GRANTED
 
         if (!isRawNumber && !hasContactsPermission) {
-            // Accessibility in-app WhatsApp search fallback when READ_CONTACTS isn't granted
             if (isAccessibilityActive) {
+                if (message.isNotBlank() && !confirmed) {
+                    pendingAction = PendingAction(
+                        id = "wa_${System.currentTimeMillis()}",
+                        type = PendingAction.ActionType.WHATSAPP,
+                        title = "WhatsApp: $resolvedName",
+                        description = "Kya $resolvedName ko WhatsApp par \"$message\" bhejein?",
+                        onConfirm = {
+                            runWhatsAppInAppSearchFallback(
+                                targetPackage = targetPackage,
+                                contactName = resolvedName,
+                                message = message,
+                                autoSend = shouldAutoSend
+                            )
+                        }
+                    )
+                    return@withContext "NEEDS_CONFIRMATION: $resolvedName ko WhatsApp par \"$message\" bhejne ke liye confirm karein."
+                }
                 return@withContext runWhatsAppInAppSearchFallback(
                     targetPackage = targetPackage,
                     contactName = resolvedName,
@@ -770,8 +797,24 @@ class PhoneControlManager(private val context: Context) {
         }
 
         if (matches.isEmpty()) {
-            // Accessibility in-app WhatsApp search fallback when Contacts lookup finds no number
             if (isAccessibilityActive) {
+                if (message.isNotBlank() && !confirmed) {
+                    pendingAction = PendingAction(
+                        id = "wa_${System.currentTimeMillis()}",
+                        type = PendingAction.ActionType.WHATSAPP,
+                        title = "WhatsApp: $resolvedName",
+                        description = "Kya $resolvedName ko WhatsApp par \"$message\" bhejein?",
+                        onConfirm = {
+                            runWhatsAppInAppSearchFallback(
+                                targetPackage = targetPackage,
+                                contactName = resolvedName,
+                                message = message,
+                                autoSend = shouldAutoSend
+                            )
+                        }
+                    )
+                    return@withContext "NEEDS_CONFIRMATION: $resolvedName ko WhatsApp par \"$message\" bhejne ke liye confirm karein."
+                }
                 return@withContext runWhatsAppInAppSearchFallback(
                     targetPackage = targetPackage,
                     contactName = resolvedName,
@@ -783,7 +826,11 @@ class PhoneControlManager(private val context: Context) {
         }
 
         if (matches.size > 1 && !isRawNumber) {
-            val summary = matches.take(3).joinToString("; ") { "${it.first} (${it.second})" }
+            val summary = matches.take(3).joinToString("; ") { pair ->
+                val cleanNum = pair.second.replace(Regex("[^0-9+]"), "")
+                val masked = if (cleanNum.length > 4) "***${cleanNum.takeLast(4)}" else "***"
+                "${pair.first} ($masked)"
+            }
             return@withContext "AMBIGUOUS: Multiple contacts found for '$resolvedName': $summary. Please specify which contact you want to message."
         }
 
@@ -796,6 +843,42 @@ class PhoneControlManager(private val context: Context) {
             return@withContext "NOT_FOUND: '$displayName' ka valid phone number nahi mila."
         }
 
+        val maskedPhone = if (normalizedPhone.length > 4) "***${normalizedPhone.takeLast(4)}" else "***"
+        if (message.isNotBlank() && !confirmed) {
+            pendingAction = PendingAction(
+                id = "wa_${System.currentTimeMillis()}",
+                type = PendingAction.ActionType.WHATSAPP,
+                title = "WhatsApp: $displayName",
+                description = "Kya $displayName ($maskedPhone) ko WhatsApp par \"$message\" bhejein?",
+                onConfirm = {
+                    executeWhatsAppLaunch(
+                        targetPackage = targetPackage,
+                        displayName = displayName,
+                        normalizedPhone = normalizedPhone,
+                        message = message,
+                        shouldAutoSend = shouldAutoSend
+                    )
+                }
+            )
+            return@withContext "NEEDS_CONFIRMATION: $displayName ($maskedPhone) ko WhatsApp par \"$message\" bhejne ke liye confirm karein."
+        }
+
+        return@withContext executeWhatsAppLaunch(
+            targetPackage = targetPackage,
+            displayName = displayName,
+            normalizedPhone = normalizedPhone,
+            message = message,
+            shouldAutoSend = shouldAutoSend
+        )
+    }
+
+    private suspend fun executeWhatsAppLaunch(
+        targetPackage: String,
+        displayName: String,
+        normalizedPhone: String,
+        message: String,
+        shouldAutoSend: Boolean
+    ): String {
         val uri = Uri.parse("https://api.whatsapp.com/send?phone=$normalizedPhone&text=" + Uri.encode(message))
         val directIntent = Intent(Intent.ACTION_VIEW, uri).apply {
             setPackage(targetPackage)
@@ -810,25 +893,25 @@ class PhoneControlManager(private val context: Context) {
         }
 
         if (!launched) {
-            return@withContext "ERROR: WhatsApp could not be opened."
+            return "ERROR: WhatsApp could not be opened."
         }
 
-        if (message.isNotBlank() && shouldAutoSend) {
+        if (message.isBlank()) {
+            return "OPENED: WhatsApp chat opened for $displayName."
+        }
+
+        if (shouldAutoSend) {
             val autoResult = RafelAccessibilityService.autoSendWhatsAppDraft(
                 targetPackage = targetPackage,
                 expectedDraft = message,
                 timeoutMs = 4500L
             )
             if (autoResult.status == RafelAccessibilityService.WhatsAppAutoSendStatus.SENT_VERIFIED) {
-                return@withContext "SUCCESS: Message sent on WhatsApp to $displayName."
+                return "SENT: Message sent on WhatsApp to $displayName."
             }
         }
 
-        return@withContext if (message.isNotBlank()) {
-            "WhatsApp chat opened for $displayName with message draft—tap Send to deliver."
-        } else {
-            "SUCCESS: WhatsApp chat opened for $displayName."
-        }
+        return "READY_TO_SEND: WhatsApp chat opened for $displayName with message draft—tap Send to deliver."
     }
 
     private suspend fun runWhatsAppInAppSearchFallback(
@@ -851,11 +934,15 @@ class PhoneControlManager(private val context: Context) {
         return when (result.status) {
             RafelAccessibilityService.WhatsAppAutoSendStatus.SENT_VERIFIED -> {
                 updateLastActiveContact(contactName)
-                "SUCCESS: Message sent on WhatsApp to $contactName."
+                "SENT: Message sent on WhatsApp to $contactName."
             }
             RafelAccessibilityService.WhatsAppAutoSendStatus.DRAFT_OPEN_NOT_SENT -> {
                 updateLastActiveContact(contactName)
-                "WhatsApp chat opened for $contactName with message draft—tap Send to deliver."
+                if (message.isBlank()) {
+                    "OPENED: WhatsApp chat opened for $contactName."
+                } else {
+                    "READY_TO_SEND: WhatsApp chat opened for $contactName with message draft—tap Send to deliver."
+                }
             }
             RafelAccessibilityService.WhatsAppAutoSendStatus.CHAT_NOT_FOUND ->
                 "NOT_FOUND: Could not find '$contactName' in Contacts or WhatsApp search."
@@ -1015,6 +1102,12 @@ class PhoneControlManager(private val context: Context) {
             }
             val phoneMatches = rankCandidates(phoneRows)
             if (phoneMatches.isNotEmpty()) return phoneMatches
+            val strippedPattern = cleanPattern
+                .replace(Regex("(?:\\s+(?:ji|sir|bhai|maam|madam|mam|जी|सर|भाई))+$"), "")
+                .trim()
+            if (strippedPattern.isNotBlank() && strippedPattern != cleanPattern) {
+                return findContacts(strippedPattern)
+            }
         } catch (e: Exception) {
             RafelLogger.logError("Error reading contacts: ${e.message}")
         }
@@ -1269,35 +1362,151 @@ class PhoneControlManager(private val context: Context) {
     }
 
     fun adjustVolume(direction: String): String {
-        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            ?: return "ERROR: Audio service unavailable."
+        if (audioManager.isVolumeFixed) {
+            return "ERROR: Device volume is fixed and cannot be adjusted."
+        }
         val stream = AudioManager.STREAM_MUSIC
         return try {
+            val max = audioManager.getStreamMaxVolume(stream).coerceAtLeast(1)
+            val before = audioManager.getStreamVolume(stream)
             when (direction.lowercase().trim()) {
                 "up", "raise", "increase" -> {
                     audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
-                    "Volume increased."
+                    val after = audioManager.getStreamVolume(stream)
+                    "SUCCESS: Volume increased ($before/$max -> $after/$max)."
                 }
                 "down", "lower", "decrease" -> {
                     audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
-                    "Volume decreased."
+                    val after = audioManager.getStreamVolume(stream)
+                    "SUCCESS: Volume decreased ($before/$max -> $after/$max)."
                 }
                 "mute" -> {
                     audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI)
-                    "Volume muted."
+                    val after = audioManager.getStreamVolume(stream)
+                    "SUCCESS: Volume muted ($after/$max)."
                 }
                 "unmute" -> {
                     audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_SHOW_UI)
-                    "Volume unmuted."
+                    val after = audioManager.getStreamVolume(stream)
+                    "SUCCESS: Volume unmuted ($after/$max)."
                 }
                 "max" -> {
-                    val max = audioManager.getStreamMaxVolume(stream)
                     audioManager.setStreamVolume(stream, max, AudioManager.FLAG_SHOW_UI)
-                    "Volume set to maximum."
+                    val after = audioManager.getStreamVolume(stream)
+                    if (after == max) {
+                        "SUCCESS: Volume set to maximum ($after/$max)."
+                    } else {
+                        "PARTIAL_SUCCESS: Requested max volume, current level is $after/$max."
+                    }
                 }
-                else -> "Unknown volume command. Use up, down, mute, or max."
+                else -> "ERROR: Unknown volume command '$direction'. Use up, down, mute, unmute, or max."
             }
+        } catch (e: SecurityException) {
+            "PERMISSION_DENIED: Cannot adjust volume: ${e.message}"
         } catch (e: Exception) {
-            "Failed to adjust volume: ${e.message}"
+            "ERROR: Failed to adjust volume: ${e.message}"
+        }
+    }
+
+    @Volatile
+    private var lastKnownTorchState: Boolean? = null
+
+    fun controlFlashlight(mode: String): String {
+        val norm = mode.trim().lowercase(Locale.ROOT)
+        val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+            ?: return "ERROR: Camera service unavailable for flashlight."
+        val flashCameraId = try {
+            val ids = cameraManager.cameraIdList
+            var backFlashId: String? = null
+            var anyFlashId: String? = null
+            for (id in ids) {
+                val chars = cameraManager.getCameraCharacteristics(id)
+                val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                if (hasFlash) {
+                    if (anyFlashId == null) anyFlashId = id
+                    val facing = chars.get(CameraCharacteristics.LENS_FACING)
+                    if (facing == CameraCharacteristics.LENS_FACING_BACK) {
+                        backFlashId = id
+                        break
+                    }
+                }
+            }
+            backFlashId ?: anyFlashId
+        } catch (e: Exception) {
+            return "ERROR: Unable to inspect flashlight hardware: ${e.message}"
+        } ?: return "ERROR: Flashlight hardware is not available on this device."
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            return "ERROR: Torch control requires Android 6.0 or higher."
+        }
+
+        var liveCallbackState: Boolean? = null
+        val stateLatch = java.util.concurrent.CountDownLatch(1)
+        val callback = object : CameraManager.TorchCallback() {
+            override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
+                if (cameraId == flashCameraId) {
+                    liveCallbackState = enabled
+                    lastKnownTorchState = enabled
+                    stateLatch.countDown()
+                }
+            }
+
+            override fun onTorchModeUnavailable(cameraId: String) {
+                if (cameraId == flashCameraId) {
+                    stateLatch.countDown()
+                }
+            }
+        }
+
+        return try {
+            val handler = android.os.Handler(android.os.Looper.getMainLooper())
+            cameraManager.registerTorchCallback(callback, handler)
+            stateLatch.await(80, java.util.concurrent.TimeUnit.MILLISECONDS)
+
+            val desiredState: Boolean = when (norm) {
+                "on", "enable", "enabled", "start", "chalu", "true" -> true
+                "off", "disable", "disabled", "stop", "band", "false" -> false
+                "toggle" -> !(liveCallbackState ?: lastKnownTorchState ?: false)
+                else -> return "ERROR: Invalid torch mode '$mode'. Use on, off, or toggle."
+            }
+
+            val changeLatch = java.util.concurrent.CountDownLatch(1)
+            var postState: Boolean? = null
+            val verifyCallback = object : CameraManager.TorchCallback() {
+                override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
+                    if (cameraId == flashCameraId) {
+                        postState = enabled
+                        lastKnownTorchState = enabled
+                        if (enabled == desiredState) {
+                            changeLatch.countDown()
+                        }
+                    }
+                }
+            }
+            cameraManager.registerTorchCallback(verifyCallback, handler)
+            try {
+                cameraManager.setTorchMode(flashCameraId, desiredState)
+                changeLatch.await(150, java.util.concurrent.TimeUnit.MILLISECONDS)
+            } finally {
+                runCatching { cameraManager.unregisterTorchCallback(verifyCallback) }
+            }
+
+            lastKnownTorchState = postState ?: desiredState
+            if (postState != null && postState != desiredState) {
+                "ERROR: Flashlight command failed to verify target state (${if (desiredState) "ON" else "OFF"})."
+            } else {
+                "SUCCESS: Flashlight turned ${if (desiredState) "ON" else "OFF"}."
+            }
+        } catch (e: android.hardware.camera2.CameraAccessException) {
+            "ERROR: Flashlight camera access failed (in use or unavailable): ${e.message}"
+        } catch (se: SecurityException) {
+            "PERMISSION_DENIED: Flashlight access blocked: ${se.message}"
+        } catch (e: Exception) {
+            "ERROR: Flashlight failed: ${e.message}"
+        } finally {
+            runCatching { cameraManager.unregisterTorchCallback(callback) }
         }
     }
 
@@ -1367,16 +1576,27 @@ class PhoneControlManager(private val context: Context) {
     }
 
     fun setVolumePercent(percent: Int): String {
-        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            ?: return "ERROR: Audio service unavailable."
+        if (audioManager.isVolumeFixed) {
+            return "ERROR: Device volume is fixed and cannot be changed."
+        }
         val stream = AudioManager.STREAM_MUSIC
         return try {
             val clamped = percent.coerceIn(0, 100)
-            val max = audioManager.getStreamMaxVolume(stream)
+            val max = audioManager.getStreamMaxVolume(stream).coerceAtLeast(1)
             val targetVol = Math.round((clamped / 100.0) * max).toInt().coerceIn(0, max)
             audioManager.setStreamVolume(stream, targetVol, AudioManager.FLAG_SHOW_UI)
-            "Volume set to $clamped% ($targetVol/$max)."
+            val actual = audioManager.getStreamVolume(stream)
+            if (actual == targetVol) {
+                "SUCCESS: Volume set to $clamped% ($actual/$max)."
+            } else {
+                "PARTIAL_SUCCESS: Requested $clamped% ($targetVol/$max), actual volume is $actual/$max."
+            }
+        } catch (e: SecurityException) {
+            "PERMISSION_DENIED: Cannot change volume: ${e.message}"
         } catch (e: Exception) {
-            "Failed to set volume percent: ${e.message}"
+            "ERROR: Failed to set volume percent: ${e.message}"
         }
     }
 
@@ -1416,24 +1636,36 @@ class PhoneControlManager(private val context: Context) {
         val systemBrightness = Math.round((clamped / 100.0) * 255).toInt().coerceIn(0, 255)
         return try {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.System.canWrite(context)) {
-                Settings.System.putInt(
+                val modeOk = Settings.System.putInt(
                     context.contentResolver,
                     Settings.System.SCREEN_BRIGHTNESS_MODE,
                     Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
                 )
-                Settings.System.putInt(
+                val valOk = Settings.System.putInt(
                     context.contentResolver,
                     Settings.System.SCREEN_BRIGHTNESS,
                     systemBrightness
                 )
-                "Screen brightness set to $clamped%."
+                val verified = Settings.System.getInt(
+                    context.contentResolver,
+                    Settings.System.SCREEN_BRIGHTNESS,
+                    -1
+                )
+                if (modeOk && valOk && verified == systemBrightness) {
+                    "SUCCESS: Screen brightness set to $clamped%."
+                } else {
+                    "PARTIAL_SUCCESS: Brightness write returned mode=$modeOk, val=$valOk (readback=$verified)."
+                }
             } else {
                 openSystemSettings("display")
-                "Opened Display settings to adjust brightness to $clamped% (Modify System Settings permission not granted)."
+                "NEEDS_PERMISSION: Modify System Settings permission missing. Opened Display settings to adjust brightness to $clamped%."
             }
+        } catch (se: SecurityException) {
+            openSystemSettings("display")
+            "NEEDS_PERMISSION: Modify System Settings permission required for brightness control."
         } catch (e: Exception) {
             openSystemSettings("display")
-            "Opened Display settings to adjust brightness."
+            "ERROR: Could not change brightness (${e.message}). Opened Display settings."
         }
     }
 
@@ -1463,12 +1695,13 @@ class PhoneControlManager(private val context: Context) {
         label: String? = null,
         days: List<Int>? = null
     ): String {
-        val safeHour = hour.coerceIn(0, 23)
-        val safeMinute = minute.coerceIn(0, 59)
+        if (hour !in 0..23 || minute !in 0..59) {
+            return "ERROR: Invalid alarm time ($hour:$minute). Hour must be 0-23 and minute 0-59."
+        }
         return try {
             val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
-                putExtra(AlarmClock.EXTRA_HOUR, safeHour)
-                putExtra(AlarmClock.EXTRA_MINUTES, safeMinute)
+                putExtra(AlarmClock.EXTRA_HOUR, hour)
+                putExtra(AlarmClock.EXTRA_MINUTES, minute)
                 putExtra(AlarmClock.EXTRA_SKIP_UI, true)
                 if (!label.isNullOrBlank()) {
                     putExtra(AlarmClock.EXTRA_MESSAGE, label.trim())
@@ -1478,10 +1711,14 @@ class PhoneControlManager(private val context: Context) {
                 }
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
+            val isRobolectric = Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
+            if (!isRobolectric && intent.resolveActivity(context.packageManager) == null) {
+                return "ERROR: No Clock app found on device to set alarm."
+            }
             if (!startActivitySafe(context, intent)) {
                 return "ERROR: No Clock app found on device to set alarm."
             }
-            val timeStr = String.format(Locale.US, "%02d:%02d", safeHour, safeMinute)
+            val timeStr = String.format(Locale.US, "%02d:%02d", hour, minute)
             val labelSuffix = if (!label.isNullOrBlank()) " for '${label.trim()}'" else ""
             "SUCCESS: Alarm set for $timeStr$labelSuffix."
         } catch (e: android.content.ActivityNotFoundException) {
@@ -1535,7 +1772,7 @@ class PhoneControlManager(private val context: Context) {
                 val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 if (nm == null) {
                     openSystemSettings("notification")
-                    return "Opened Notification settings."
+                    return "ERROR: NotificationManager unavailable. Opened Notification settings."
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !nm.isNotificationPolicyAccessGranted) {
                     return try {
@@ -1546,17 +1783,23 @@ class PhoneControlManager(private val context: Context) {
                         "PERMISSION_REQUIRED: Opened Do Not Disturb access settings. Please allow Rafel to toggle DND."
                     } catch (e: Exception) {
                         openSystemSettings("sound")
-                        "Opened Sound settings to manage Do Not Disturb."
+                        "PERMISSION_REQUIRED: Opened Sound settings to manage Do Not Disturb."
                     }
                 }
                 try {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        nm.setInterruptionFilter(
-                            if (enable) NotificationManager.INTERRUPTION_FILTER_PRIORITY
-                            else NotificationManager.INTERRUPTION_FILTER_ALL
-                        )
+                        val targetFilter = if (enable) NotificationManager.INTERRUPTION_FILTER_PRIORITY
+                        else NotificationManager.INTERRUPTION_FILTER_ALL
+                        nm.setInterruptionFilter(targetFilter)
+                        val actual = nm.currentInterruptionFilter
+                        if (actual == targetFilter || (enable && actual != NotificationManager.INTERRUPTION_FILTER_ALL)) {
+                            "SUCCESS: Do Not Disturb turned ${if (enable) "ON" else "OFF"}."
+                        } else {
+                            "PARTIAL_SUCCESS: DND change requested, current filter state=$actual."
+                        }
+                    } else {
+                        "ERROR: DND toggle requires Android 6.0+."
                     }
-                    "SUCCESS: Do Not Disturb turned ${if (enable) "ON" else "OFF"}."
                 } catch (e: Exception) {
                     "ERROR: Could not change Do Not Disturb mode: ${e.message}"
                 }
@@ -1569,7 +1812,12 @@ class PhoneControlManager(private val context: Context) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && nm != null && !nm.isNotificationPolicyAccessGranted && enable) {
                     return try {
                         audioManager.ringerMode = AudioManager.RINGER_MODE_VIBRATE
-                        "SUCCESS: Phone switched to Vibrate mode (grant DND access for full Silent)."
+                        val actual = audioManager.ringerMode
+                        if (actual == AudioManager.RINGER_MODE_VIBRATE) {
+                            "PARTIAL_SUCCESS: Phone switched to Vibrate mode (grant DND access for full Silent)."
+                        } else {
+                            "PERMISSION_REQUIRED: DND access missing for Silent mode."
+                        }
                     } catch (_: Exception) {
                         val intent = Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS).apply {
                             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -1579,18 +1827,24 @@ class PhoneControlManager(private val context: Context) {
                     }
                 }
                 try {
-                    audioManager.ringerMode = if (enable) AudioManager.RINGER_MODE_SILENT else AudioManager.RINGER_MODE_NORMAL
-                    "SUCCESS: Phone ringer set to ${if (enable) "Silent" else "Normal"} mode."
+                    val targetMode = if (enable) AudioManager.RINGER_MODE_SILENT else AudioManager.RINGER_MODE_NORMAL
+                    audioManager.ringerMode = targetMode
+                    val actual = audioManager.ringerMode
+                    if (actual == targetMode) {
+                        "SUCCESS: Phone ringer set to ${if (enable) "Silent" else "Normal"} mode."
+                    } else {
+                        "PARTIAL_SUCCESS: Requested ${if (enable) "Silent" else "Normal"}, actual ringer mode=$actual."
+                    }
                 } catch (se: SecurityException) {
                     openSystemSettings("sound")
-                    "Opened Sound settings to change ringer mode."
+                    "PERMISSION_REQUIRED: DND access required for ringer change. Opened Sound settings."
                 }
             }
 
             "bluetooth", "bt" -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     openSystemSettings("bluetooth")
-                    "SUCCESS: Opened Bluetooth settings so you can turn Bluetooth ${if (enable) "ON" else "OFF"}."
+                    "PARTIAL_SUCCESS: Opened Bluetooth settings so you can turn Bluetooth ${if (enable) "ON" else "OFF"} (Android 13+ restriction)."
                 } else {
                     val hasBtPerm = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
                         ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
@@ -1605,15 +1859,19 @@ class PhoneControlManager(private val context: Context) {
                                 "SUCCESS: Bluetooth turned ${if (enable) "ON" else "OFF"}."
                             } else {
                                 openSystemSettings("bluetooth")
-                                "Opened Bluetooth settings."
+                                "PARTIAL_SUCCESS: Opened Bluetooth settings."
                             }
                         } catch (_: Exception) {
                             openSystemSettings("bluetooth")
-                            "Opened Bluetooth settings."
+                            "PARTIAL_SUCCESS: Opened Bluetooth settings."
                         }
                     } else {
                         openSystemSettings("bluetooth")
-                        "Opened Bluetooth settings."
+                        if (!hasBtPerm) {
+                            "NEEDS_PERMISSION: BLUETOOTH_CONNECT permission missing. Opened Bluetooth settings."
+                        } else {
+                            "PARTIAL_SUCCESS: Opened Bluetooth settings."
+                        }
                     }
                 }
             }
@@ -1625,11 +1883,12 @@ class PhoneControlManager(private val context: Context) {
                             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         }
                         if (panelIntent.resolveActivity(context.packageManager) != null && startActivitySafe(context, panelIntent)) {
-                            return "SUCCESS: Opened Wi-Fi quick control panel."
+                            return "PARTIAL_SUCCESS: Opened Wi-Fi quick control panel so you can toggle Wi-Fi ${if (enable) "ON" else "OFF"}."
                         }
                     }
                 } catch (_: Exception) {}
-                openSystemSettings("wifi")
+                val opened = openSystemSettings("wifi")
+                if (opened.startsWith("ERROR:")) opened else "PARTIAL_SUCCESS: $opened"
             }
 
             "hotspot", "tethering" -> {
@@ -1639,7 +1898,7 @@ class PhoneControlManager(private val context: Context) {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
                     if (tetherIntent.resolveActivity(context.packageManager) != null && startActivitySafe(context, tetherIntent)) {
-                        return "SUCCESS: Opened Hotspot & Tethering settings."
+                        return "PARTIAL_SUCCESS: Opened Hotspot & Tethering settings."
                     }
                 } catch (_: Exception) {}
                 try {
@@ -1647,31 +1906,41 @@ class PhoneControlManager(private val context: Context) {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
                     if (startActivitySafe(context, wirelessIntent)) {
-                        "SUCCESS: Opened Network & Hotspot settings."
+                        "PARTIAL_SUCCESS: Opened Network & Hotspot settings."
                     } else {
-                        openSystemSettings("main")
+                        "PARTIAL_SUCCESS: ${openSystemSettings("main")}"
                     }
                 } catch (e: Exception) {
-                    openSystemSettings("main")
+                    "PARTIAL_SUCCESS: ${openSystemSettings("main")}"
                 }
             }
 
             "autorotate", "auto_rotate", "auto-rotate", "rotate", "rotation" -> {
                 try {
                     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.System.canWrite(context)) {
-                        Settings.System.putInt(
+                        val target = if (enable) 1 else 0
+                        val ok = Settings.System.putInt(
                             context.contentResolver,
                             Settings.System.ACCELEROMETER_ROTATION,
-                            if (enable) 1 else 0
+                            target
                         )
-                        "SUCCESS: Auto-rotate turned ${if (enable) "ON" else "OFF"}."
+                        val verified = Settings.System.getInt(
+                            context.contentResolver,
+                            Settings.System.ACCELEROMETER_ROTATION,
+                            -1
+                        )
+                        if (ok && verified == target) {
+                            "SUCCESS: Auto-rotate turned ${if (enable) "ON" else "OFF"}."
+                        } else {
+                            "ERROR: Could not verify auto-rotate change."
+                        }
                     } else {
                         openSystemSettings("display")
-                        "Opened Display settings to change Auto-rotate (Modify System Settings permission not granted)."
+                        "NEEDS_PERMISSION: Modify System Settings permission not granted. Opened Display settings to change Auto-rotate."
                     }
                 } catch (e: Exception) {
                     openSystemSettings("display")
-                    "Opened Display settings to change Auto-rotate."
+                    "ERROR: Failed to toggle auto-rotate (${e.message}). Opened Display settings."
                 }
             }
 

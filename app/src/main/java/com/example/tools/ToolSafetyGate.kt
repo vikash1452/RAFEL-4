@@ -99,7 +99,8 @@ object ToolSafetyGate {
                 "saveUserRule", "listUserRules", "deleteUserRule", "runMacro",
                 "scanQrBarcode", "flipCamera", "playMusicVibe", "showWhiteboard",
                 "scheduleDailyTask", "openInBrowser", "configureAutoReply", "summarizeGroupMessages",
-                "connectAppViaComposio", "listConnectedComposioApps", "executeComposioAction"
+                "connectAppViaComposio", "listConnectedComposioApps", "executeComposioAction",
+                "saveMemory", "recallMemory"
             )
             val callingTools = listOf("searchAndCallContact", "sendSms", "sendWhatsAppMessage", "composeMessage", "sendGmail")
             if (isDirectOrLiveAudioTurn && (toolName in nonDestructiveTools || toolName in callingTools)) {
@@ -248,6 +249,21 @@ object ToolSafetyGate {
             semanticResult.intent == AssistantIntent.CANCEL_ACTION ||
             semanticResult.intent == AssistantIntent.STOP_LISTENING ||
             AssistantIntentRouter.isCasualConversationalText(rawTranscript)
+
+        if (AssistantIntentRouter.isInformationalHowOrWhatQuestion(rawTranscript)) {
+            return ToolDecisionResult(
+                userTurnId = userTurnId,
+                transcript = rawTranscript,
+                toolCallId = toolCallId,
+                userIntent = "QUESTION",
+                requestedTool = toolName,
+                explicitAction = false,
+                target = null,
+                confidence = 0.96f,
+                allowed = false,
+                reason = "Denied: Informational question does not request executing '$toolName'."
+            )
+        }
 
         // 4. Strict Intent to Tool Matching (Default: UNKNOWN TOOL = DENY)
         val decision: ToolDecisionResult = when (toolName) {
@@ -1601,6 +1617,36 @@ object ToolSafetyGate {
                     requestedTool = toolName, explicitAction = isAllowed, target = "$appTarget:$toolSlug",
                     confidence = if (isAllowed) 0.94f else 0.15f, allowed = isAllowed,
                     reason = if (isAllowed) "Composio connected-app action verified." else "Denied: Missing target app/tool or non-actionable utterance."
+                )
+            }
+
+            "saveMemory" -> {
+                val matched = matchingIntent(AssistantIntent.SAVE_MEMORY)
+                val factArg = args["fact"]?.jsonPrimitive?.content ?: matched?.target
+                val isAllowed = !factArg.isNullOrBlank() && (
+                    matched != null || listOf("yaad", "remember", "memory", "याद").any { lowerTranscript.contains(it) }
+                    )
+                ToolDecisionResult(
+                    userTurnId, rawTranscript, toolCallId,
+                    userIntent = if (isAllowed) "SAVE_MEMORY" else semanticResult.intent.name,
+                    requestedTool = toolName, explicitAction = isAllowed, target = factArg?.take(60),
+                    confidence = if (isAllowed) 0.96f else 0.20f, allowed = isAllowed,
+                    reason = if (isAllowed) "Explicit memory save instruction verified." else "Denied: Requires explicit remember/yaad rakhna instruction."
+                )
+            }
+
+            "recallMemory" -> {
+                val matched = matchingIntent(AssistantIntent.RECALL_MEMORY)
+                val isAllowed = matched != null || listOf(
+                    "yaad", "memory", "memories", "baat ki", "bataya tha", "talk about", "told you", "याद", "बताया था", "बात की"
+                ).any { lowerTranscript.contains(it) }
+                ToolDecisionResult(
+                    userTurnId, rawTranscript, toolCallId,
+                    userIntent = if (isAllowed) "RECALL_MEMORY" else semanticResult.intent.name,
+                    requestedTool = toolName, explicitAction = isAllowed,
+                    target = args["query"]?.jsonPrimitive?.content ?: matched?.target,
+                    confidence = if (isAllowed) 0.96f else 0.20f, allowed = isAllowed,
+                    reason = if (isAllowed) "Memory/history recall query verified." else "Denied: Requires explicit memory or history recall question."
                 )
             }
 

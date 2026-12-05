@@ -1,7 +1,12 @@
 package com.example.capability
 
+import android.app.AlarmManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.os.Build
+import android.provider.Settings
 import com.example.ai.router.AIModelManager
 import com.example.ai.security.GeminiSecureGateway
 import com.example.composio.ComposioManager
@@ -290,6 +295,38 @@ class CapabilityRegistry(private val context: Context) {
                     if (!hasAccessibility) {
                         append(" WhatsApp chat draft open ho sakta hai; hands-free auto-send ke liye Accessibility enable karein.")
                     }
+                }
+                "phone_controls" -> {
+                    val hasFlashHardware = runCatching {
+                        val camMgr = appContext.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+                        camMgr?.cameraIdList?.any { id ->
+                            camMgr.getCameraCharacteristics(id)
+                                .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                        } == true
+                    }.getOrDefault(false)
+                    if (hasFlashHardware) {
+                        append(" Flashlight hardware ready hai.")
+                    } else {
+                        append(" Flashlight hardware detect nahi hua (volume, alarm aur system controls ready hain).")
+                    }
+                    val canWriteSettings = runCatching { Settings.System.canWrite(appContext) }.getOrDefault(false)
+                    if (!canWriteSettings) {
+                        append(" Screen brightness control ke liye Modify System Settings (WRITE_SETTINGS) permission chahiye.")
+                    }
+                }
+                "reminders" -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val canExactAlarm = runCatching {
+                            val alarmMgr = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+                            alarmMgr?.canScheduleExactAlarms() != false
+                        }.getOrDefault(true)
+                        if (!canExactAlarm) {
+                            append(" Exact-time reminders ke liye Alarms & Reminders access enable karna helpful hai.")
+                        }
+                    }
+                }
+                "memory" -> {
+                    append(" On-device Room database (saved memories aur conversation history) active aur ready hai.")
                 }
                 "security_lock" -> {
                     if (!SecurityManager.hasPin(appContext)) {

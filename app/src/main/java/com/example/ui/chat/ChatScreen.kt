@@ -385,7 +385,10 @@ fun UnifiedChatScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 OutlinedButton(
-                                    onClick = { com.example.phone.PhoneControlManager.clearPendingAction() },
+                                    onClick = {
+                                        com.example.phone.PhoneControlManager.clearPendingAction()
+                                        conversationManager.addRafelTextMessage("Action cancel kar diya gaya hai.")
+                                    },
                                     modifier = Modifier.weight(1f),
                                     shape = RoundedCornerShape(8.dp),
                                     colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White.copy(alpha = 0.8f))
@@ -395,7 +398,9 @@ fun UnifiedChatScreen(
                                 Button(
                                     onClick = {
                                         coroutineScope.launch {
-                                            com.example.phone.PhoneControlManager.confirmPendingAction()
+                                            val result = com.example.phone.PhoneControlManager.confirmPendingAction()
+                                            val parsed = com.example.tools.ActionResult.fromRawOutput("confirmPendingAction", result)
+                                            conversationManager.addRafelTextMessage(parsed.toUserFacingMessage())
                                         }
                                     },
                                     modifier = Modifier.weight(1f),

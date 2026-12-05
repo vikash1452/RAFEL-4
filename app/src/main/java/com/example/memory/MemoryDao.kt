@@ -45,6 +45,15 @@ interface MemoryDao {
     @Query("SELECT * FROM conversation_turns ORDER BY timestamp ASC")
     suspend fun getAllTurns(): List<ConversationTurnEntity>
 
+    @Query("SELECT * FROM conversation_turns WHERE timestamp >= :fromMillis AND timestamp <= :toMillis ORDER BY timestamp ASC LIMIT :limit")
+    suspend fun getTurnsInRange(fromMillis: Long, toMillis: Long, limit: Int = 60): List<ConversationTurnEntity>
+
+    @Query("SELECT * FROM conversation_turns WHERE text LIKE '%' || :query || '%' ORDER BY timestamp DESC LIMIT :limit")
+    suspend fun searchTurns(query: String, limit: Int = 25): List<ConversationTurnEntity>
+
+    @Query("SELECT * FROM user_memories WHERE `key` LIKE '%' || :query || '%' OR value LIKE '%' || :query || '%' OR category LIKE '%' || :query || '%' ORDER BY updatedAt DESC")
+    suspend fun searchMemories(query: String): List<UserMemoryEntity>
+
     // Notes
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertNote(note: NoteEntity): Long

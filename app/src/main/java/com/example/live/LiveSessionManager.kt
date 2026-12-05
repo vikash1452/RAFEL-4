@@ -367,13 +367,13 @@ class LiveSessionManager(
             })
             add(buildJsonObject {
                 put("name", "toggleTorch")
-                put("description", "Turn flashlight on or off.")
+                put("description", "Turn flashlight on, off, or toggle it.")
                 putJsonObject("parameters") {
                     put("type", "OBJECT")
                     putJsonObject("properties") {
                         putJsonObject("state") {
                             put("type", "STRING")
-                            put("description", "'on' or 'off'")
+                            put("description", "'on', 'off', or 'toggle'")
                         }
                     }
                     putJsonArray("required") { add("state") }
@@ -1032,6 +1032,45 @@ class LiveSessionManager(
                     putJsonArray("required") { add("appName"); add("toolSlug") }
                 }
             })
+            add(buildJsonObject {
+                put("name", "saveMemory")
+                put("description", "Save an explicit user fact, preference, or personal memory requested by the user.")
+                putJsonObject("parameters") {
+                    put("type", "OBJECT")
+                    putJsonObject("properties") {
+                        putJsonObject("fact") {
+                            put("type", "STRING")
+                            put("description", "The exact fact or memory the user asked to remember")
+                        }
+                        putJsonObject("key") {
+                            put("type", "STRING")
+                            put("description", "Optional short key label for the memory")
+                        }
+                        putJsonObject("category") {
+                            put("type", "STRING")
+                            put("description", "Optional category such as 'user_fact', 'preference', or 'important'")
+                        }
+                    }
+                    putJsonArray("required") { add("fact") }
+                }
+            })
+            add(buildJsonObject {
+                put("name", "recallMemory")
+                put("description", "Recall saved user memories or past conversation history from the local database.")
+                putJsonObject("parameters") {
+                    put("type", "OBJECT")
+                    putJsonObject("properties") {
+                        putJsonObject("query") {
+                            put("type", "STRING")
+                            put("description", "Topic, keyword, or question to search in memories and past conversations")
+                        }
+                        putJsonObject("timePeriod") {
+                            put("type", "STRING")
+                            put("description", "Optional time hint such as 'today', 'yesterday', or 'kal'")
+                        }
+                    }
+                }
+            })
         }
     }
 
@@ -1513,10 +1552,12 @@ class LiveSessionManager(
             com.example.voice.VoiceBehaviorSettings.VOICE_DELIVERY_DIRECTIVE + "\n\n" + """
 PHONE TOOLS (SILENT & NATURAL):
 - Default to normal conversation. Greetings or casual talk ("Hello", "Hi", "Hey Rafel", "Hello Rahul", "Kya haal hai") NEVER call any tool—"Hello" never means "Call".
-- Only call tools on an explicit action verb: `searchAndCallContact` (call/phone lagao), `openApp` (open/kholo), `searchYouTube` (YouTube par video/song search karo), `sendWhatsAppMessage` (WhatsApp bhejo), `composeMessage` (Instagram/Telegram/Messenger/Signal/SMS draft), `readRecentMessages`, `explainMessage`, `sendSms`, `describeScreen`, `setAlarm`, `setTimer`, `toggleDeviceSetting`, `controlMedia`, `getDeviceStatus`, `saveNote`, `getNotes`, `setReminder`, `readScreenText`, `accessibilityGesture`, `getRecentCalls`, `startCameraVision`, `stopCameraVision`, `captureCameraSnapshot`, `announceIncomingCall`, `handleIncomingCallAction`, `setDrivingMode`, `runRoutine`, `getDailyBriefing`, `deepLinkAction`, `readClipboard`, `writeClipboard`, `logExpense`, `getExpenseSummary`, `saveUserRule`, `listUserRules`, `deleteUserRule`, `runMacro`, `scanQrBarcode`, `flipCamera`, `playMusicVibe`, `showWhiteboard`, `scheduleDailyTask`, `openInBrowser`, `configureAutoReply`, `summarizeGroupMessages`, `connectAppViaComposio` (mobile apps ko Composio se connect karo), `listConnectedComposioApps` (connected apps list karo), `executeComposioAction` (Composio connected app par action chalao), `triggerSos` (ONLY on explicit emergency SOS command).
+- Only call tools on an explicit action verb: `searchAndCallContact` (call/phone lagao), `openApp` (open/kholo), `searchYouTube` (YouTube par video/song search karo), `sendWhatsAppMessage` (WhatsApp bhejo), `composeMessage` (Instagram/Telegram/Messenger/Signal/SMS draft), `readRecentMessages`, `explainMessage`, `sendSms`, `describeScreen`, `setAlarm`, `setTimer`, `toggleTorch`, `adjustVolume`, `setVolumePercent`, `setBrightness`, `toggleDeviceSetting`, `controlMedia`, `getDeviceStatus`, `saveNote`, `getNotes`, `setReminder`, `saveMemory`, `recallMemory`, `readScreenText`, `accessibilityGesture`, `getRecentCalls`, `startCameraVision`, `stopCameraVision`, `captureCameraSnapshot`, `announceIncomingCall`, `handleIncomingCallAction`, `setDrivingMode`, `runRoutine`, `getDailyBriefing`, `deepLinkAction`, `readClipboard`, `writeClipboard`, `logExpense`, `getExpenseSummary`, `saveUserRule`, `listUserRules`, `deleteUserRule`, `runMacro`, `scanQrBarcode`, `flipCamera`, `playMusicVibe`, `showWhiteboard`, `scheduleDailyTask`, `openInBrowser`, `configureAutoReply`, `summarizeGroupMessages`, `connectAppViaComposio` (mobile apps ko Composio se connect karo), `listConnectedComposioApps` (connected apps list karo), `executeComposioAction` (Composio connected app par action chalao), `triggerSos` (ONLY on explicit emergency SOS command).
 - Composio Connected Apps rule: When the user asks to connect/link apps like YouTube, WhatsApp, Instagram, Gmail, Spotify, or all mobile apps via Composio, ALWAYS call `connectAppViaComposio(appName=...)`; when they ask which apps are connected, call `listConnectedComposioApps()`.
 - App open rule: Whenever the user asks to open/kholo/launch/chalao any app (e.g. "WhatsApp खोलो", "Open WhatsApp", "व्हाट्सऐप खोल दो", "Instagram kholo", "Settings kholo"), ALWAYS call `openApp(appName=...)` immediately — NEVER verbally claim you opened the app without calling `openApp`.
 - YouTube rule: Whenever the user asks to search, play, show, or find a video/song on YouTube (e.g. "YouTube par Arijit Singh dikhao", "YouTube par DJ song search karo", "play lofi on YouTube"), ALWAYS call `searchYouTube(query)`—NEVER call `googleSearch` or plain `openApp("YouTube")`.
+- Torch & Memory rule: `toggleTorch` accepts `'on'`, `'off'`, or `'toggle'`. When the user asks to remember something ("yaad rakhna", "remember this"), call `saveMemory(fact=...)`. When asked what they told you or what was discussed earlier ("kal humne kya baat ki", "maine kya bataya tha"), call `recallMemory(query=..., timePeriod=...)` and NEVER invent facts if `recallMemory` returns `EMPTY:`.
+- Alarm/Reminder clarity rule: If an alarm or reminder request has no time or an ambiguous 1-12 hour without AM/PM (subah/shaam/raat), ask the user to clarify before setting.
 - Follow-up context: When user says "usi ko" / "usko" / "him" / "her" / "them" right after checking recent calls or messaging/calling someone, use that contact name (or pass the pronoun so the phone controller resolves it).
 - Execute tools silently without announcing your plan. Never invent phone numbers or dial 121; always pass the exact spoken `contactName`.
 - After a tool returns, reply casually and truthfully like a friend in 1 short sentence:
@@ -1524,7 +1565,7 @@ PHONE TOOLS (SILENT & NATURAL):
   * `searchYouTube` SUCCESS -> confirm YouTube par search khol diya hai.
   * `searchAndCallContact` SUCCESS -> casually confirm the dialer/call is up | AMBIGUOUS -> ask which contact | NOT_FOUND -> say you couldn't find that contact.
   * `sendWhatsAppMessage` -> reply strictly matching the returned result: if it says `Message sent on WhatsApp` -> confirm WhatsApp par message bhej diya hai; if it says `draft` / `tap Send` -> say WhatsApp khul gaya hai aur message ready hai, bas Send daba dena (never claim it was sent unless the tool confirmed it was sent); if `NOT_INSTALLED` -> say WhatsApp isn't installed.
-  * Other tools (camera vision, QR scan, camera flip, custom user rules, UI macros, music vibes, study whiteboard, daily scheduled tasks, mini browser, auto-reply, group digest, SOS, incoming call actions, driving mode, routines, briefing, deep-links, clipboard, expenses, alarms, timers, reminders, notes, settings) -> reply naturally and truthfully based on the returned result.
+  * Other tools (camera vision, QR scan, camera flip, custom user rules, UI macros, music vibes, study whiteboard, daily scheduled tasks, mini browser, auto-reply, group digest, SOS, incoming call actions, driving mode, routines, briefing, deep-links, clipboard, expenses, alarms, timers, reminders, notes, memory, settings) -> reply naturally and truthfully based on the returned result.
         """.trimIndent()
 
         val memoryContext = com.example.conversation.RafelConversationManager.getInstance(context).formatVoiceHistoryContext(limit = 10)
@@ -2413,11 +2454,29 @@ PHONE TOOLS (SILENT & NATURAL):
                 when (intentResult.target) {
                     "torch_on" -> "toggleTorch" to buildJsonObject { put("state", "on") }
                     "torch_off" -> "toggleTorch" to buildJsonObject { put("state", "off") }
+                    "torch_toggle" -> "toggleTorch" to buildJsonObject { put("state", "toggle") }
                     "volume" -> {
                         val dir = intentResult.secondaryData ?: "up"
                         "adjustVolume" to buildJsonObject { put("direction", dir) }
                     }
+                    "volume_percent" -> {
+                        val pct = intentResult.secondaryData?.toIntOrNull()
+                        if (pct != null) {
+                            "setVolumePercent" to buildJsonObject { put("percent", pct) }
+                        } else null
+                    }
                     else -> null
+                }
+            }
+            com.example.tools.AssistantIntent.SAVE_MEMORY -> {
+                val fact = intentResult.target?.takeIf { it.isNotBlank() } ?: clean
+                "saveMemory" to buildJsonObject { put("fact", fact) }
+            }
+            com.example.tools.AssistantIntent.RECALL_MEMORY -> {
+                "recallMemory" to buildJsonObject {
+                    put("query", intentResult.target?.takeIf { it.isNotBlank() } ?: clean)
+                    val timeHint = intentResult.secondaryData?.takeIf { it.isNotBlank() }
+                    if (timeHint != null) put("timePeriod", timeHint)
                 }
             }
             com.example.tools.AssistantIntent.SCAN_QR_BARCODE -> "scanQrBarcode" to buildJsonObject {}

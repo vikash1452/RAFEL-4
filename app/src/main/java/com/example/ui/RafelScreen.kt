@@ -1219,6 +1219,9 @@ fun HomeScreen(
                                         onClick = {
                                             coroutineScope.launch {
                                                 PhoneControlManager.clearPendingAction()
+                                                com.example.conversation.RafelConversationManager
+                                                    .getInstance(context)
+                                                    .addRafelTextMessage("Action cancel kar diya gaya hai.")
                                             }
                                         },
                                         modifier = Modifier.weight(1f),
@@ -1230,7 +1233,11 @@ fun HomeScreen(
                                     Button(
                                         onClick = {
                                             coroutineScope.launch {
-                                                PhoneControlManager.confirmPendingAction()
+                                                val result = PhoneControlManager.confirmPendingAction()
+                                                val parsed = com.example.tools.ActionResult.fromRawOutput("confirmPendingAction", result)
+                                                com.example.conversation.RafelConversationManager
+                                                    .getInstance(context)
+                                                    .addRafelTextMessage(parsed.toUserFacingMessage())
                                             }
                                         },
                                         modifier = Modifier.weight(1f),
