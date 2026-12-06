@@ -3,7 +3,12 @@ package com.example.live
 import android.content.Context
 import android.util.Base64
 import com.example.BuildConfig
+import com.example.conversation.RafelConversationManager
+import com.example.tools.ActionResult
+import com.example.tools.ActionStatus
 import com.example.tools.ToolExecutionEngine
+import com.example.tools.ToolExecutionTracker
+import com.example.tools.ToolSelfRecovery
 import com.example.tools.UserTurnContext
 import com.example.voice.RafelLiveDiagnostics
 import com.example.voice.RafelLogger
@@ -143,936 +148,9 @@ class LiveSessionManager(
         }
     }
 
-    // Android device control tool definitions
-    private val toolsJson = buildJsonObject {
-        putJsonArray("functionDeclarations") {
-            add(buildJsonObject {
-                put("name", "openApp")
-                put("description", "Open an installed Android application, such as WhatsApp, Instagram, YouTube, Settings, Phone, Camera, or Calculator. ALWAYS call this tool when the user asks to open/kholo/launch an app.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("appName") {
-                            put("type", "STRING")
-                            put("description", "The name of the app to launch in English (e.g. 'WhatsApp', 'Instagram', 'YouTube', 'Settings', 'Phone')")
-                        }
-                        putJsonObject("packageName") {
-                            put("type", "STRING")
-                            put("description", "Optional Android package name (e.g. 'com.whatsapp'). Omit if unsure.")
-                        }
-                    }
-                    putJsonArray("required") { add("appName") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "searchAndCallContact")
-                put("description", "Search for a contact name on the device and call them. Can open dialer or use a specific SIM card.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("contactName") {
-                            put("type", "STRING")
-                            put("description", "The EXACT name of the contact as spoken by the user.")
-                        }
-                        putJsonObject("recipient") {
-                            put("type", "STRING")
-                            put("description", "Optional recipient name or phone number.")
-                        }
-                        putJsonObject("phoneNumber") {
-                            put("type", "STRING")
-                            put("description", "Optional phone number or digits.")
-                        }
-                        putJsonObject("useDialer") {
-                            put("type", "BOOLEAN")
-                            put("description", "Set to true if user wants to see number on dial pad before calling")
-                        }
-                        putJsonObject("simSlot") {
-                            put("type", "INTEGER")
-                            put("description", "1 for SIM 1, 2 for SIM 2 if specified.")
-                        }
-                    }
-                    putJsonArray("required") { add("contactName") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "sendWhatsAppMessage")
-                put("description", "Open or send a WhatsApp message to a specific contact with text.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("contactName") {
-                            put("type", "STRING")
-                            put("description", "The EXACT name of the contact as spoken by the user.")
-                        }
-                        putJsonObject("message") {
-                            put("type", "STRING")
-                        }
-                        putJsonObject("sendNow") {
-                            put("type", "BOOLEAN")
-                            put("description", "Optional. Set true only when the user explicitly commanded sending immediately and Accessibility auto-send is available.")
-                        }
-                    }
-                    putJsonArray("required") { add("contactName"); add("message") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "composeMessage")
-                put("description", "Compose or draft a message across messaging apps (WhatsApp, Instagram, Telegram, Messenger, Signal, SMS).")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("platform") {
-                            put("type", "STRING")
-                            put("description", "The app platform: 'WhatsApp', 'Instagram', 'Telegram', 'Messenger', 'Signal', or 'SMS'.")
-                        }
-                        putJsonObject("recipient") {
-                            put("type", "STRING")
-                            put("description", "Name of the recipient contact.")
-                        }
-                        putJsonObject("message") {
-                            put("type", "STRING")
-                            put("description", "The text message content.")
-                        }
-                    }
-                    putJsonArray("required") { add("platform"); add("recipient"); add("message") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "readRecentMessages")
-                put("description", "Read aloud recent incoming message notifications from WhatsApp, Instagram, Telegram, Messenger, Signal, or SMS.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("platform") {
-                            put("type", "STRING")
-                            put("description", "Optional platform filter (e.g. 'Instagram', 'Telegram', 'WhatsApp', 'Messenger', 'SMS', or omit for all).")
-                        }
-                        putJsonObject("limit") {
-                            put("type", "INTEGER")
-                            put("description", "Max number of messages to read (default 3).")
-                        }
-                    }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "explainMessage")
-                put("description", "Explain the meaning of the latest read message or specified text in simple terms.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("messageText") {
-                            put("type", "STRING")
-                            put("description", "Optional text of the message to explain. If omitted, explains the last read message.")
-                        }
-                    }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "clearMessageCache")
-                put("description", "Clears temporary message notifications cache.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {}
-                }
-            })
-            add(buildJsonObject {
-                put("name", "sendGmail")
-                put("description", "Draft or send an email.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("recipientEmail") { put("type", "STRING") }
-                        putJsonObject("subject") { put("type", "STRING") }
-                        putJsonObject("body") { put("type", "STRING") }
-                    }
-                    putJsonArray("required") { add("recipientEmail"); add("subject"); add("body") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "searchYouTube")
-                put("description", "Search for a query on YouTube app.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("query") { put("type", "STRING") }
-                    }
-                    putJsonArray("required") { add("query") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "adjustVolume")
-                put("description", "Adjust device volume (up, down, mute, unmute, max).")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("direction") {
-                            put("type", "STRING")
-                            put("description", "'up', 'down', 'mute', 'unmute', or 'max'")
-                        }
-                    }
-                    putJsonArray("required") { add("direction") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "setVolumePercent")
-                put("description", "Set device volume to a percentage (0 to 100).")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("percent") {
-                            put("type", "INTEGER")
-                            put("description", "Volume percentage (0-100)")
-                        }
-                    }
-                    putJsonArray("required") { add("percent") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "getSimCardInfo")
-                put("description", "Check active SIM cards information.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {}
-                }
-            })
-            add(buildJsonObject {
-                put("name", "openQuickSettings")
-                put("description", "Pull down quick settings toggle panel.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {}
-                }
-            })
-            add(buildJsonObject {
-                put("name", "clickTextOnScreen")
-                put("description", "Tap on any visible text on the active screen.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("text") {
-                            put("type", "STRING")
-                            put("description", "Text to tap on screen")
-                        }
-                    }
-                    putJsonArray("required") { add("text") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "openNotificationPanel")
-                put("description", "Pull down notification drawer.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {}
-                }
-            })
-            add(buildJsonObject {
-                put("name", "toggleTorch")
-                put("description", "Turn flashlight on, off, or toggle it.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("state") {
-                            put("type", "STRING")
-                            put("description", "'on', 'off', or 'toggle'")
-                        }
-                    }
-                    putJsonArray("required") { add("state") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "setBrightness")
-                put("description", "Set screen brightness (0 to 100).")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("level") {
-                            put("type", "INTEGER")
-                            put("description", "0 to 100")
-                        }
-                    }
-                    putJsonArray("required") { add("level") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "sendSms")
-                put("description", "Send an SMS message to a contact or phone number. Requires confirmation for safety.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("contactName") {
-                            put("type", "STRING")
-                            put("description", "Contact name or phone number")
-                        }
-                        putJsonObject("message") {
-                            put("type", "STRING")
-                            put("description", "SMS text message content")
-                        }
-                        putJsonObject("confirmed") {
-                            put("type", "BOOLEAN")
-                            put("description", "Set to true if user already confirmed sending this SMS")
-                        }
-                    }
-                    putJsonArray("required") { add("contactName"); add("message") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "openCamera")
-                put("description", "Launch the device camera.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {}
-                }
-            })
-            add(buildJsonObject {
-                put("name", "openGallery")
-                put("description", "Show user photos or open gallery/files.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {}
-                }
-            })
-            add(buildJsonObject {
-                put("name", "getCurrentLocation")
-                put("description", "Get the user's current GPS location and address (Where am I).")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {}
-                }
-            })
-            add(buildJsonObject {
-                put("name", "openMaps")
-                put("description", "Open Google Maps navigation to a specific destination.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("destination") {
-                            put("type", "STRING")
-                            put("description", "Place, address, or landmark")
-                        }
-                    }
-                    putJsonArray("required") { add("destination") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "openSettings")
-                put("description", "Open specific device settings, e.g. 'wifi', 'bluetooth', 'display', 'sound', 'battery', 'notifications', 'accessibility', 'main'.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("type") {
-                            put("type", "STRING")
-                            put("description", "Setting section: 'wifi', 'bluetooth', 'display', 'sound', 'battery', 'notifications', or 'main'")
-                        }
-                    }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "addCalendarEvent")
-                put("description", "Schedule or add an event to the calendar.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("title") {
-                            put("type", "STRING")
-                            put("description", "Event title")
-                        }
-                        putJsonObject("description") {
-                            put("type", "STRING")
-                            put("description", "Event description")
-                        }
-                    }
-                    putJsonArray("required") { add("title") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "confirmPendingAction")
-                put("description", "Execute the user-confirmed pending sensitive action (such as placing a phone call or sending an SMS after user says yes/confirm).")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {}
-                }
-            })
-            add(buildJsonObject {
-                put("name", "cancelPendingAction")
-                put("description", "Cancel the pending sensitive action when user says no/cancel/stop.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {}
-                }
-            })
-            add(buildJsonObject {
-                put("name", "describeScreen")
-                put("description", "Capture and visually understand/describe what is currently visible on the phone screen during screen sharing.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {}
-                }
-            })
-            add(buildJsonObject {
-                put("name", "stopScreenShare")
-                put("description", "Stop sharing the device screen with Rafel.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {}
-                }
-            })
-            add(buildJsonObject {
-                put("name", "playMedia")
-                put("description", "Play media (song, video) by title or query.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("query") {
-                            put("type", "STRING")
-                            put("description", "Search query")
-                        }
-                    }
-                    putJsonArray("required") { add("query") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "setAlarm")
-                put("description", "Set an alarm at a specific hour (0-23) and minute (0-59), with optional label and weekdays (Calendar.SUNDAY=1 .. Calendar.SATURDAY=7).")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("hour") { put("type", "INTEGER") }
-                        putJsonObject("minute") { put("type", "INTEGER") }
-                        putJsonObject("label") { put("type", "STRING") }
-                        putJsonObject("days") {
-                            put("type", "ARRAY")
-                            putJsonObject("items") { put("type", "INTEGER") }
-                        }
-                    }
-                    putJsonArray("required") { add("hour"); add("minute") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "setTimer")
-                put("description", "Start a countdown timer for the given duration in seconds, with optional label.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("seconds") { put("type", "INTEGER") }
-                        putJsonObject("label") { put("type", "STRING") }
-                    }
-                    putJsonArray("required") { add("seconds") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "toggleDeviceSetting")
-                put("description", "Toggle or open device settings: 'dnd', 'silent', 'bluetooth', 'wifi', 'hotspot', 'autorotate' with state 'on' or 'off'.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("setting") {
-                            put("type", "STRING")
-                            put("description", "One of: dnd, silent, bluetooth, wifi, hotspot, autorotate")
-                        }
-                        putJsonObject("state") {
-                            put("type", "STRING")
-                            put("description", "'on' or 'off'")
-                        }
-                    }
-                    putJsonArray("required") { add("setting"); add("state") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "controlMedia")
-                put("description", "Control currently playing media playback: 'pause', 'play', 'resume', 'next', 'previous', or 'stop'.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("action") {
-                            put("type", "STRING")
-                            put("description", "One of: pause, play, resume, next, previous, stop")
-                        }
-                    }
-                    putJsonArray("required") { add("action") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "getDeviceStatus")
-                put("description", "Check device battery level/charging status, storage free space, or network type.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("type") {
-                            put("type", "STRING")
-                            put("description", "One of: battery, storage, network, or all")
-                        }
-                    }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "saveNote")
-                put("description", "Save a quick text note to persistent device memory.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("content") { put("type", "STRING") }
-                    }
-                    putJsonArray("required") { add("content") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "getNotes")
-                put("description", "Retrieve saved notes, optionally filtered by a search keyword.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("query") { put("type", "STRING") }
-                    }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "setReminder")
-                put("description", "Schedule a timed notification reminder using delayMinutes or triggerAtMillis.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("title") { put("type", "STRING") }
-                        putJsonObject("triggerAtMillis") { put("type", "INTEGER") }
-                        putJsonObject("delayMinutes") { put("type", "INTEGER") }
-                    }
-                    putJsonArray("required") { add("title") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "readScreenText")
-                put("description", "Read visible text currently displayed on the screen via Accessibility (excludes passwords).")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {}
-                }
-            })
-            add(buildJsonObject {
-                put("name", "accessibilityGesture")
-                put("description", "Perform screen navigation or scroll: 'back', 'home', 'recents', 'scroll_up', or 'scroll_down'.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("action") {
-                            put("type", "STRING")
-                            put("description", "One of: back, home, recents, scroll_up, scroll_down")
-                        }
-                        putJsonObject("confirmed") {
-                            put("type", "BOOLEAN")
-                            put("description", "Only true if user explicitly confirmed a send tap.")
-                        }
-                    }
-                    putJsonArray("required") { add("action") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "getRecentCalls")
-                put("description", "Read recent incoming, outgoing, or missed calls from call history.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("filter") {
-                            put("type", "STRING")
-                            put("description", "One of: missed, incoming, outgoing, or all")
-                        }
-                        putJsonObject("limit") { put("type", "INTEGER") }
-                    }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "startCameraVision")
-                put("description", "Start live camera vision streaming so Rafel can see through the camera and answer questions like 'Ye kya hai?' or 'Is bill ka total kitna hai?'.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("mode") {
-                            put("type", "STRING")
-                            put("description", "Optional mode, e.g. 'live'")
-                        }
-                    }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "stopCameraVision")
-                put("description", "Stop live camera vision streaming.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {}
-                }
-            })
-            add(buildJsonObject {
-                put("name", "captureCameraSnapshot")
-                put("description", "Capture a single camera frame and send it to Rafel for immediate visual analysis.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {}
-                }
-            })
-            add(buildJsonObject {
-                put("name", "announceIncomingCall")
-                put("description", "Check and announce who is currently calling on the phone.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {}
-                }
-            })
-            add(buildJsonObject {
-                put("name", "handleIncomingCallAction")
-                put("description", "Silence or decline an incoming call and optionally send a quick WhatsApp or SMS reply.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("action") {
-                            put("type", "STRING")
-                            put("description", "One of: silence, decline, reply")
-                        }
-                        putJsonObject("replyMessage") {
-                            put("type", "STRING")
-                            put("description", "Optional quick reply text, e.g. 'Main baad me call karta hoon'")
-                        }
-                        putJsonObject("channel") {
-                            put("type", "STRING")
-                            put("description", "'whatsapp' or 'sms'")
-                        }
-                    }
-                    putJsonArray("required") { add("action") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "setDrivingMode")
-                put("description", "Enable or disable Driving / Bike hands-free mode.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("enabled") { put("type", "BOOLEAN") }
-                    }
-                    putJsonArray("required") { add("enabled") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "runRoutine")
-                put("description", "Run a multi-action routine: 'good_night', 'office_mode', 'study_mode', 'driving_mode', or a saved custom routine.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("routineName") {
-                            put("type", "STRING")
-                            put("description", "Routine key: good_night, office_mode, study_mode, driving_mode")
-                        }
-                        putJsonObject("destination") {
-                            put("type", "STRING")
-                            put("description", "Optional Maps destination for driving_mode")
-                        }
-                    }
-                    putJsonArray("required") { add("routineName") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "getDailyBriefing")
-                put("description", "Get today's morning daily briefing including calendar events, pending reminders, unread messages, and battery/network status.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {}
-                }
-            })
-            add(buildJsonObject {
-                put("name", "deepLinkAction")
-                put("description", "Open a specific search or action inside Amazon, Flipkart, Spotify, or Google Maps.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("app") {
-                            put("type", "STRING")
-                            put("description", "Target app: amazon, flipkart, spotify, or maps")
-                        }
-                        putJsonObject("action") {
-                            put("type", "STRING")
-                            put("description", "Action type: search or play")
-                        }
-                        putJsonObject("query") {
-                            put("type", "STRING")
-                            put("description", "Search query or place category, e.g. 'nearest petrol pump'")
-                        }
-                    }
-                    putJsonArray("required") { add("app"); add("query") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "readClipboard")
-                put("description", "Read the current text stored in the device clipboard.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {}
-                }
-            })
-            add(buildJsonObject {
-                put("name", "writeClipboard")
-                put("description", "Copy translated, rewritten, or requested text to the device clipboard.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("text") { put("type", "STRING") }
-                    }
-                    putJsonArray("required") { add("text") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "logExpense")
-                put("description", "Log one or more expenses (hisab) with amount, category, and optional note or rawText for compound expenses.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("amount") { put("type", "NUMBER") }
-                        putJsonObject("category") { put("type", "STRING") }
-                        putJsonObject("note") { put("type", "STRING") }
-                        putJsonObject("rawText") {
-                            put("type", "STRING")
-                            put("description", "Optional full multi-item expense text like 'Aaj 250 rupaye petrol aur 80 chai me kharch hue'")
-                        }
-                    }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "getExpenseSummary")
-                put("description", "Get total expenses and category breakdown for period: 'today', 'week', 'month', or 'all'.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("period") {
-                            put("type", "STRING")
-                            put("description", "One of: today, week, month, all")
-                        }
-                    }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "saveUserRule")
-                put("description", "Save a persistent custom behavioral rule for Rafel (e.g., 'Ab se hamesha chhote jawab do', 'Mujhe Sir bulao'). Never overrides safety or permissions.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("ruleText") { put("type", "STRING") }
-                        putJsonObject("category") { put("type", "STRING") }
-                    }
-                    putJsonArray("required") { add("ruleText") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "listUserRules")
-                put("description", "List all saved custom user behavioral rules.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {}
-                }
-            })
-            add(buildJsonObject {
-                put("name", "deleteUserRule")
-                put("description", "Delete a custom user rule by its ID number or matching text.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("queryOrId") { put("type", "STRING") }
-                    }
-                    putJsonArray("required") { add("queryOrId") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "runMacro")
-                put("description", "Execute a multi-step UI automation macro playbook (e.g., 'WhatsApp Status Check', 'YouTube Shorts', 'Instagram Reels', 'Battery Settings').")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("macroName") { put("type", "STRING") }
-                    }
-                    putJsonArray("required") { add("macroName") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "scanQrBarcode")
-                put("description", "Activate live ML Kit QR and Barcode scanner via the camera to read UPI payment links, URLs, Wi-Fi QR codes, or barcodes.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {}
-                }
-            })
-            add(buildJsonObject {
-                put("name", "flipCamera")
-                put("description", "Flip the live camera vision lens between back (rear) and front (selfie) camera.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {}
-                }
-            })
-            add(buildJsonObject {
-                put("name", "playMusicVibe")
-                put("description", "Launch curated music vibe playlist: 'chill', 'gym', 'party', 'romantic', 'sad', 'study', or 'favourite'.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("vibe") {
-                            put("type", "STRING")
-                            put("description", "One of: chill, gym, party, romantic, sad, study, favourite")
-                        }
-                    }
-                    putJsonArray("required") { add("vibe") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "showWhiteboard")
-                put("description", "Populate the Study Whiteboard with a structured topic title, summary, and numbered step-by-step explanation cards.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("topic") { put("type", "STRING") }
-                        putJsonObject("summary") { put("type", "STRING") }
-                        putJsonObject("steps") {
-                            put("type", "ARRAY")
-                            putJsonObject("items") { put("type", "STRING") }
-                        }
-                    }
-                    putJsonArray("required") { add("topic") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "scheduleDailyTask")
-                put("description", "Schedule a daily recurring task, reminder, briefing, or routine at hour (0-23) and minute (0-59).")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("title") { put("type", "STRING") }
-                        putJsonObject("hour") { put("type", "INTEGER") }
-                        putJsonObject("minute") { put("type", "INTEGER") }
-                        putJsonObject("actionType") {
-                            put("type", "STRING")
-                            put("description", "NOTIFICATION, DAILY_BRIEFING, or ROUTINE")
-                        }
-                        putJsonObject("actionPayload") { put("type", "STRING") }
-                    }
-                    putJsonArray("required") { add("title"); add("hour") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "openInBrowser")
-                put("description", "Open a URL or web search inside Rafel's built-in In-App Mini Browser.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("url") { put("type", "STRING") }
-                    }
-                    putJsonArray("required") { add("url") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "configureAutoReply")
-                put("description", "Configure WhatsApp/messaging auto-reply mode: 'off', 'driving', 'busy', or 'custom', with optional customMessage and skipGroups boolean.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("mode") {
-                            put("type", "STRING")
-                            put("description", "One of: off, driving, busy, custom")
-                        }
-                        putJsonObject("customMessage") { put("type", "STRING") }
-                        putJsonObject("skipGroups") { put("type", "BOOLEAN") }
-                    }
-                    putJsonArray("required") { add("mode") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "summarizeGroupMessages")
-                put("description", "Summarize recent unread WhatsApp/messaging group notifications into a concise digest.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("groupName") { put("type", "STRING") }
-                    }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "triggerSos")
-                put("description", "ONLY on explicit emergency SOS user request ('Emergency SOS bhejo', 'Send SOS'): send location-enriched emergency alert to trusted SOS contacts.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("customNote") { put("type", "STRING") }
-                    }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "connectAppViaComposio")
-                put("description", "Connect a mobile app (e.g. YouTube, WhatsApp, Instagram, Gmail, Google Calendar, Spotify, Telegram, Slack, Notion, GitHub, or 'all' for next installed app) to Rafel via Composio OAuth Connect Link.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("appName") {
-                            put("type", "STRING")
-                            put("description", "App name or toolkit slug such as youtube, whatsapp, instagram, gmail, spotify, or 'all'")
-                        }
-                    }
-                    putJsonArray("required") { add("appName") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "listConnectedComposioApps")
-                put("description", "Scan supported apps installed on the user's phone and list which apps are currently connected via Composio.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {}
-                }
-            })
-            add(buildJsonObject {
-                put("name", "executeComposioAction")
-                put("description", "Execute an action on an app that is already connected via Composio (e.g. YouTube, WhatsApp, Instagram, Gmail, Calendar, Drive, Spotify, Notion, GitHub).")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("appName") { put("type", "STRING") }
-                        putJsonObject("toolSlug") { put("type", "STRING") }
-                        putJsonObject("argumentsJson") { put("type", "STRING") }
-                    }
-                    putJsonArray("required") { add("appName"); add("toolSlug") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "saveMemory")
-                put("description", "Save an explicit user fact, preference, or personal memory requested by the user.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("fact") {
-                            put("type", "STRING")
-                            put("description", "The exact fact or memory the user asked to remember")
-                        }
-                        putJsonObject("key") {
-                            put("type", "STRING")
-                            put("description", "Optional short key label for the memory")
-                        }
-                        putJsonObject("category") {
-                            put("type", "STRING")
-                            put("description", "Optional category such as 'user_fact', 'preference', or 'important'")
-                        }
-                    }
-                    putJsonArray("required") { add("fact") }
-                }
-            })
-            add(buildJsonObject {
-                put("name", "recallMemory")
-                put("description", "Recall saved user memories or past conversation history from the local database.")
-                putJsonObject("parameters") {
-                    put("type", "OBJECT")
-                    putJsonObject("properties") {
-                        putJsonObject("query") {
-                            put("type", "STRING")
-                            put("description", "Topic, keyword, or question to search in memories and past conversations")
-                        }
-                        putJsonObject("timePeriod") {
-                            put("type", "STRING")
-                            put("description", "Optional time hint such as 'today', 'yesterday', or 'kal'")
-                        }
-                    }
-                }
-            })
-        }
-    }
+    // Android device control tool definitions — shared single source of truth
+    private val toolsJson
+        get() = com.example.tools.RafelToolDeclarations.liveToolsJson
 
     /**
      * Resolves the user-configured API key from encrypted storage.
@@ -2360,9 +1438,10 @@ PHONE TOOLS (SILENT & NATURAL):
                         "ERROR: Tool '$name' failed: ${e.message}"
                     }
 
+                    val actionResult = toolEngine.resolveStructuredResult(id, name, resultStr)
                     lastToolResult = resultStr
                     if (BuildConfig.DEBUG) {
-                        android.util.Log.i("RAFEL-DIAGNOSTIC", "TOOL_RESULT_SENT: id=$id, name=$name, result=$resultStr")
+                        android.util.Log.i("RAFEL-DIAGNOSTIC", "TOOL_RESULT_SENT: id=$id, name=$name, status=${actionResult.status}, result=$resultStr")
 
                         val effectiveTranscript = turnSnapshot.transcript ?: liveInputTranscript ?: "VOICE_INPUT"
                         android.util.Log.i("RAFEL-ROUTER", "=== REQUEST ROUTER DIAGNOSTIC ===")
@@ -2375,12 +1454,24 @@ PHONE TOOLS (SILENT & NATURAL):
                         continue
                     }
 
+                    val isOk = actionResult.status == ActionStatus.SUCCESS || actionResult.status == ActionStatus.PARTIAL_SUCCESS
+                    val failureReason = if (actionResult.status == ActionStatus.FAILED || actionResult.status == ActionStatus.NEEDS_PERMISSION) {
+                        ToolExecutionTracker.classifyFailureReason(name, actionResult)?.name
+                    } else null
+
                     functionResponses.add(
                         buildJsonObject {
                             put("id", id)
                             put("name", name)
                             putJsonObject("response") {
                                 put("result", resultStr)
+                                put("status", actionResult.status.name)
+                                put("ok", isOk)
+                                put("needsConfirmation", actionResult.status == ActionStatus.NEEDS_CONFIRMATION)
+                                put("needsPermission", actionResult.status == ActionStatus.NEEDS_PERMISSION)
+                                actionResult.missingPermission?.let { put("missingPermission", it) }
+                                actionResult.whatsAppState?.let { put("whatsAppState", it.name) }
+                                failureReason?.let { put("failureReason", it) }
                             }
                         }
                     )
@@ -2437,6 +1528,19 @@ PHONE TOOLS (SILENT & NATURAL):
                 val targetApp = intentResult.target?.takeIf { it.isNotBlank() } ?: return null
                 "openApp" to buildJsonObject { put("appName", targetApp) }
             }
+            com.example.tools.AssistantIntent.SEARCH_CONTACTS -> {
+                val q = intentResult.target?.takeIf { it.isNotBlank() } ?: return null
+                "searchContacts" to buildJsonObject { put("query", q) }
+            }
+            com.example.tools.AssistantIntent.CALL_CONTACT -> {
+                val contact = intentResult.target?.takeIf { it.isNotBlank() } ?: return null
+                // Safety: only opens dialer/confirmation (confirmed = false)
+                "searchAndCallContact" to buildJsonObject {
+                    put("contactName", contact)
+                    put("useDialer", false)
+                    put("confirmed", false)
+                }
+            }
             com.example.tools.AssistantIntent.SEARCH_YOUTUBE -> {
                 val query = intentResult.target?.takeIf { it.isNotBlank() } ?: return null
                 "searchYouTube" to buildJsonObject { put("query", query) }
@@ -2448,6 +1552,7 @@ PHONE TOOLS (SILENT & NATURAL):
                     put("contactName", contact)
                     put("message", msg)
                     put("sendNow", false)
+                    put("confirmed", false)
                 }
             }
             com.example.tools.AssistantIntent.DEVICE_CONTROL -> {
@@ -2465,8 +1570,129 @@ PHONE TOOLS (SILENT & NATURAL):
                             "setVolumePercent" to buildJsonObject { put("percent", pct) }
                         } else null
                     }
+                    "brightness" -> {
+                        val lvl = intentResult.secondaryData?.toIntOrNull()
+                        if (lvl != null) {
+                            "setBrightness" to buildJsonObject { put("level", lvl) }
+                        } else null
+                    }
+                    "sim" -> "getSimCardInfo" to buildJsonObject {}
+                    "maps", "navigate" -> {
+                        val dest = intentResult.secondaryData?.takeIf { it.isNotBlank() } ?: return null
+                        "openMaps" to buildJsonObject { put("destination", dest) }
+                    }
+                    "play_media" -> {
+                        val q = intentResult.secondaryData?.takeIf { it.isNotBlank() } ?: return null
+                        "playMedia" to buildJsonObject { put("query", q) }
+                    }
+                    "location" -> "getCurrentLocation" to buildJsonObject {}
+                    "notifications" -> "openNotificationPanel" to buildJsonObject {}
+                    "quick_settings" -> "openQuickSettings" to buildJsonObject {}
+                    "click" -> {
+                        val t = intentResult.secondaryData?.takeIf { it.isNotBlank() } ?: return null
+                        "clickTextOnScreen" to buildJsonObject { put("text", t) }
+                    }
+                    "accessibility_nav" -> "performAccessibilityAction" to buildJsonObject {
+                        put("actionType", intentResult.secondaryData ?: "back")
+                    }
                     else -> null
                 }
+            }
+            com.example.tools.AssistantIntent.SET_ALARM -> {
+                if (intentResult.target == "NEEDS_TIME" || intentResult.secondaryData == "AMBIGUOUS_PERIOD") {
+                    null
+                } else {
+                    val parts = (intentResult.target ?: "").split(":")
+                    val h = parts.getOrNull(0)?.toIntOrNull() ?: return null
+                    val m = parts.getOrNull(1)?.toIntOrNull() ?: 0
+                    "setAlarm" to buildJsonObject {
+                        put("hour", h)
+                        put("minute", m)
+                        if (!intentResult.secondaryData.isNullOrBlank()) {
+                            put("label", intentResult.secondaryData)
+                        }
+                    }
+                }
+            }
+            com.example.tools.AssistantIntent.SET_TIMER -> {
+                val sec = intentResult.target?.toIntOrNull()?.takeIf { it > 0 } ?: return null
+                "setTimer" to buildJsonObject {
+                    put("seconds", sec)
+                    if (!intentResult.secondaryData.isNullOrBlank()) put("label", intentResult.secondaryData)
+                }
+            }
+            com.example.tools.AssistantIntent.SET_REMINDER -> {
+                if (intentResult.secondaryData == "NEEDS_TIME") {
+                    null
+                } else {
+                    val title = intentResult.target?.takeIf { it.isNotBlank() } ?: return null
+                    val meta = intentResult.secondaryData.orEmpty()
+                    "setReminder" to buildJsonObject {
+                        put("title", title)
+                        when {
+                            meta.startsWith("delay:") -> put("delayMinutes", meta.removePrefix("delay:").toIntOrNull() ?: 15)
+                            meta.startsWith("time:") -> meta.removePrefix("time:").toLongOrNull()?.let { put("triggerAtMillis", it) }
+                        }
+                    }
+                }
+            }
+            com.example.tools.AssistantIntent.SAVE_NOTE -> {
+                val content = intentResult.target?.takeIf { it.isNotBlank() } ?: return null
+                "saveNote" to buildJsonObject { put("content", content) }
+            }
+            com.example.tools.AssistantIntent.GET_NOTES -> {
+                "getNotes" to buildJsonObject {
+                    intentResult.target?.takeIf { it.isNotBlank() }?.let { put("query", it) }
+                }
+            }
+            com.example.tools.AssistantIntent.TOGGLE_SETTING -> {
+                val setting = intentResult.target?.takeIf { it.isNotBlank() } ?: return null
+                "toggleDeviceSetting" to buildJsonObject {
+                    put("setting", setting)
+                    put("state", intentResult.secondaryData ?: "on")
+                }
+            }
+            com.example.tools.AssistantIntent.MEDIA_CONTROL -> {
+                "controlMedia" to buildJsonObject { put("action", intentResult.target ?: "pause") }
+            }
+            com.example.tools.AssistantIntent.DEVICE_STATUS -> {
+                "getDeviceStatus" to buildJsonObject { put("type", intentResult.target ?: "all") }
+            }
+            com.example.tools.AssistantIntent.READ_MESSAGES -> {
+                "readRecentMessages" to buildJsonObject {
+                    intentResult.target?.takeIf { it.isNotBlank() }?.let { put("platform", it) }
+                    put("limit", 3)
+                }
+            }
+            com.example.tools.AssistantIntent.RECENT_CALLS -> {
+                "getRecentCalls" to buildJsonObject {
+                    put("filter", intentResult.target ?: "all")
+                    put("limit", intentResult.secondaryData?.toIntOrNull() ?: 5)
+                }
+            }
+            com.example.tools.AssistantIntent.DAILY_BRIEFING -> "getDailyBriefing" to buildJsonObject {}
+            com.example.tools.AssistantIntent.RUN_ROUTINE -> {
+                val r = intentResult.target?.takeIf { it.isNotBlank() } ?: return null
+                "runRoutine" to buildJsonObject {
+                    put("routineName", r)
+                    intentResult.secondaryData?.takeIf { it.isNotBlank() }?.let { put("destination", it) }
+                }
+            }
+            com.example.tools.AssistantIntent.LOG_EXPENSE -> {
+                val raw = intentResult.target?.takeIf { it.isNotBlank() } ?: return null
+                "logExpense" to buildJsonObject { put("rawText", raw) }
+            }
+            com.example.tools.AssistantIntent.EXPENSE_SUMMARY -> {
+                "getExpenseSummary" to buildJsonObject { put("period", intentResult.target ?: "month") }
+            }
+            com.example.tools.AssistantIntent.READ_CLIPBOARD -> "readClipboard" to buildJsonObject {}
+            com.example.tools.AssistantIntent.CONFIRM_ACTION -> "confirmPendingAction" to buildJsonObject {}
+            com.example.tools.AssistantIntent.CANCEL_ACTION -> "cancelPendingAction" to buildJsonObject {}
+            com.example.tools.AssistantIntent.DESCRIBE_SCREEN -> "describeScreen" to buildJsonObject {}
+            com.example.tools.AssistantIntent.STOP_SCREEN_SHARE -> "stopScreenShare" to buildJsonObject {}
+            com.example.tools.AssistantIntent.READ_SCREEN_TEXT -> "readScreenText" to buildJsonObject {}
+            com.example.tools.AssistantIntent.ACCESSIBILITY_GESTURE -> {
+                "accessibilityGesture" to buildJsonObject { put("action", intentResult.target ?: "back") }
             }
             com.example.tools.AssistantIntent.SAVE_MEMORY -> {
                 val fact = intentResult.target?.takeIf { it.isNotBlank() } ?: clean
@@ -2480,6 +1706,7 @@ PHONE TOOLS (SILENT & NATURAL):
                 }
             }
             com.example.tools.AssistantIntent.SCAN_QR_BARCODE -> "scanQrBarcode" to buildJsonObject {}
+            com.example.tools.AssistantIntent.FLIP_CAMERA -> "flipCamera" to buildJsonObject {}
             com.example.tools.AssistantIntent.START_CAMERA_VISION -> "startCameraVision" to buildJsonObject {}
             com.example.tools.AssistantIntent.STOP_CAMERA_VISION -> "stopCameraVision" to buildJsonObject {}
             com.example.tools.AssistantIntent.PLAY_MUSIC_VIBE -> {
@@ -2522,8 +1749,22 @@ PHONE TOOLS (SILENT & NATURAL):
         android.util.Log.i("RAFEL-DIAGNOSTIC", "LIVE_FALLBACK_ACTION: Model skipped toolCall for '$transcript'; executing $toolName($toolArgs) locally.")
         scope.launch {
             val resultStr = toolEngine.execute(toolName, toolArgs, turnSnapshot)
+            val actionResult = toolEngine.resolveStructuredResult(fallbackCallId, toolName, resultStr)
             lastToolResult = resultStr
-            android.util.Log.i("RAFEL-DIAGNOSTIC", "LIVE_FALLBACK_ACTION_RESULT: $toolName -> $resultStr")
+            android.util.Log.i("RAFEL-DIAGNOSTIC", "LIVE_FALLBACK_ACTION_RESULT: $toolName [${actionResult.status}] -> $resultStr")
+            if (actionResult.status == ActionStatus.FAILED || actionResult.status == ActionStatus.NEEDS_PERMISSION) {
+                val honestMsg = ToolSelfRecovery.buildHonestFailureExplanation(
+                    toolName = toolName,
+                    result = actionResult,
+                    failureReason = null
+                )
+                runCatching {
+                    val conv = RafelConversationManager.getInstance(context)
+                    conv.startNewAssistantVoiceTurn()
+                    conv.addRafelVoiceMessage(honestMsg)
+                }
+                com.example.RafelForegroundService.activeService?.speakOffline(honestMsg)
+            }
         }
         return true
     }

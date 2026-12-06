@@ -6,11 +6,20 @@ import com.example.ai.PersonaSettings
 import com.example.memory.ConversationTurnEntity
 import com.example.memory.MemoryManager
 import com.example.memory.RafelMemoryDatabase
+import com.example.phone.PhoneControlManager
+import com.example.RafelForegroundService
+import com.example.tools.ActionStatus
 import com.example.tools.AssistantIntent
 import com.example.tools.AssistantIntentRouter
+import com.example.tools.RafelToolDeclarations
+import com.example.tools.ResumedToolExecutionOutcome
 import com.example.tools.SemanticIntentResult
 import com.example.tools.ToolExecutionEngine
+import com.example.tools.ToolExecutionStage
+import com.example.tools.ToolExecutionTracker
+import com.example.tools.ToolFailureReason
 import com.example.tools.ToolSafetyGate
+import com.example.tools.ToolSelfRecovery
 import com.example.tools.UserTurnContext
 import com.example.voice.RafelLogger
 import com.example.voice.VoiceBehaviorSettings
@@ -321,8 +330,24 @@ class RafelConversationManager private constructor(private val appContext: Conte
 
         scope.launch {
             try {
-                // 1. Identify intent
-                val intentResult = AssistantIntentRouter.classifyIntent(clean)
+                // 1. Identify intent (+ short confirmation override when an action awaits confirmation)
+                val rawIntentResult = AssistantIntentRouter.classifyIntent(clean)
+                val intentResult = if (toolEngine != null &&
+                    PhoneControlManager.pendingActionFlow.value != null &&
+                    isShortPendingConfirmation(clean) &&
+                    rawIntentResult.intent != AssistantIntent.CANCEL_ACTION
+                ) {
+                    SemanticIntentResult(
+                        intent = AssistantIntent.CONFIRM_ACTION,
+                        explicitAction = true,
+                        target = null,
+                        secondaryData = null,
+                        confidence = 0.96f,
+                        reason = "Short confirmation reply for pending action"
+                    )
+                } else {
+                    rawIntentResult
+                }
                 RafelLogger.logDiagnostic("Chat typed intent classified: ${intentResult.intent} (explicitAction=${intentResult.explicitAction})")
 
                 // 2. If it's a device/phone tool action
@@ -346,7 +371,7 @@ class RafelConversationManager private constructor(private val appContext: Conte
                     return@launch
                 }
 
-                // 3. Normal conversation query: Let the LLM drive with full context, persona, and memories
+                // 3. Normal conversation / natural-language tool invocation via Gemini Function Calling
                 val manager = aiModelManager
                 val effectiveKey = apiKey.ifBlank { manager.resolveEffectiveApiKey() }
                 val history = _messages.value.dropLast(1) // exclude the just-added message
@@ -363,7 +388,13 @@ class RafelConversationManager private constructor(private val appContext: Conte
                 val streamBuffer = StringBuilder()
                 var streamingBubbleCreated = false
 
-                val enableSearchGrounding = VoiceConfig.isGoogleSearchGroundingEnabled(appContext) &&
+                val restToolBundle = if (shouldAttachRestTools(clean, intentResult.intent)) {
+                    buildRestToolExecutor(toolEngine, source = "text", prompt = clean)
+                } else {
+                    null
+                }
+                val enableSearchGrounding = restToolBundle == null &&
+                    VoiceConfig.isGoogleSearchGroundingEnabled(appContext) &&
                     manager.healthMonitor.isOnline.value
                 val responseResult = withTimeoutOrNull(25000L) {
                     if (geminiTextClientOverride == null &&
@@ -378,6 +409,8 @@ class RafelConversationManager private constructor(private val appContext: Conte
                             relevantMemorySummary = relevantMemPrompt,
                             enableSearchGrounding = enableSearchGrounding,
                             activeRulesPrompt = activeRulesPrompt,
+                            functionDeclarations = restToolBundle?.first,
+                            onExecuteFunctionCall = restToolBundle?.second,
                             onPartialChunk = { delta ->
                                 if (delta.isNotEmpty()) {
                                     streamBuffer.append(delta)
@@ -411,7 +444,9 @@ class RafelConversationManager private constructor(private val appContext: Conte
                                 newPrompt = clean,
                                 relevantMemorySummary = relevantMemPrompt,
                                 enableSearchGrounding = enableSearchGrounding,
-                                activeRulesPrompt = activeRulesPrompt
+                                activeRulesPrompt = activeRulesPrompt,
+                                functionDeclarations = restToolBundle?.first,
+                                onExecuteFunctionCall = restToolBundle?.second
                             )
                         }
                     } else {
@@ -421,7 +456,9 @@ class RafelConversationManager private constructor(private val appContext: Conte
                             newPrompt = clean,
                             relevantMemorySummary = relevantMemPrompt,
                             enableSearchGrounding = enableSearchGrounding,
-                            activeRulesPrompt = activeRulesPrompt
+                            activeRulesPrompt = activeRulesPrompt,
+                            functionDeclarations = restToolBundle?.first,
+                            onExecuteFunctionCall = restToolBundle?.second
                         )
                     }
                 } ?: Result.failure(java.util.concurrent.TimeoutException("Cloud generation timed out after 25000ms"))
@@ -538,13 +575,15 @@ class RafelConversationManager private constructor(private val appContext: Conte
      */
     suspend fun generateNaturalReply(
         userText: String,
-        apiKey: String = ""
+        apiKey: String = "",
+        toolEngine: ToolExecutionEngine? = null
     ): String {
         val clean = userText.trim()
         if (clean.isBlank()) return ""
 
         addUserTextMessage(clean)
-        if (AssistantIntentRouter.classifyIntent(clean).intent == AssistantIntent.CAPABILITY_QUERY) {
+        val classified = AssistantIntentRouter.classifyIntent(clean)
+        if (classified.intent == AssistantIntent.CAPABILITY_QUERY) {
             val replyText = resolveCapabilityQueryResponse(
                 query = clean,
                 apiKey = apiKey,
@@ -564,7 +603,13 @@ class RafelConversationManager private constructor(private val appContext: Conte
         }
         val relevantMemPrompt = memoryManager.formatRelevantMemoryPrompt(clean, recentTopic)
         val activeRulesPrompt = buildActiveRulesAndPreferencesPrompt(clean)
-        val enableSearchGrounding = VoiceConfig.isGoogleSearchGroundingEnabled(appContext) &&
+        val restToolBundle = if (shouldAttachRestTools(clean, classified.intent)) {
+            buildRestToolExecutor(toolEngine, source = "text", prompt = clean)
+        } else {
+            null
+        }
+        val enableSearchGrounding = restToolBundle == null &&
+            VoiceConfig.isGoogleSearchGroundingEnabled(appContext) &&
             manager.healthMonitor.isOnline.value
 
         val proxyOperational = com.example.ai.security.GeminiSecureGateway.isBackendProxyOperational()
@@ -580,7 +625,9 @@ class RafelConversationManager private constructor(private val appContext: Conte
                         newPrompt = clean,
                         relevantMemorySummary = relevantMemPrompt,
                         enableSearchGrounding = enableSearchGrounding,
-                        activeRulesPrompt = activeRulesPrompt
+                        activeRulesPrompt = activeRulesPrompt,
+                        functionDeclarations = restToolBundle?.first,
+                        onExecuteFunctionCall = restToolBundle?.second
                     )
                 }
             } ?: Result.failure(java.util.concurrent.TimeoutException("Cloud generation timed out after 25000ms"))
@@ -626,39 +673,39 @@ class RafelConversationManager private constructor(private val appContext: Conte
 
         addUserVoiceMessage(clean)
 
-        val classifiedIntent = AssistantIntentRouter.classifyIntent(clean)
-        // 1. Check explicit device actions (call, open app, alarm, WhatsApp, etc.)
+        val rawClassified = AssistantIntentRouter.classifyIntent(clean)
+        val classifiedIntent = if (toolEngine != null &&
+            PhoneControlManager.pendingActionFlow.value != null &&
+            isShortPendingConfirmation(clean) &&
+            rawClassified.intent != AssistantIntent.CANCEL_ACTION
+        ) {
+            SemanticIntentResult(
+                intent = AssistantIntent.CONFIRM_ACTION,
+                explicitAction = true,
+                target = null,
+                secondaryData = null,
+                confidence = 0.96f,
+                reason = "Short confirmation reply for pending action"
+            )
+        } else {
+            rawClassified
+        }
+
+        // 1. Check explicit device actions through the unified execution pipeline shared with Chat
         if (toolEngine != null && isActionIntent(classifiedIntent.intent)) {
-            buildClarificationPrompt(classifiedIntent)?.let { clarify ->
+            val outcome = executeUnifiedMappedAction(
+                transcript = clean,
+                intentResult = classifiedIntent,
+                toolEngine = toolEngine,
+                source = "voice_fallback"
+            )
+            if (outcome.handled) {
                 startNewAssistantVoiceTurn()
-                addRafelVoiceMessage(clarify)
+                addRafelVoiceMessage(outcome.replyText)
                 return VoiceFallbackReplyResult(
-                    spokenText = clarify,
-                    source = "DEVICE_TOOL_CLARIFICATION",
-                    isError = false
-                )
-            }
-            val mapped = mapIntentToTool(classifiedIntent)
-            if (mapped != null) {
-                val (toolName, toolArgs) = mapped
-                val turnContext = UserTurnContext(
-                    userTurnId = "voice_fallback_${System.currentTimeMillis()}",
-                    transcript = clean,
-                    toolCallId = "call_vf_${System.currentTimeMillis()}"
-                )
-                val safetyDecision = ToolSafetyGate.evaluate(toolName, toolArgs, turnContext)
-                val response = if (safetyDecision.allowed) {
-                    val actionResult = toolEngine.executeStructured(toolName, toolArgs, turnContext)
-                    formatToolConfirmation(classifiedIntent.intent, classifiedIntent.target, actionResult.rawOutput, actionResult)
-                } else {
-                    safetyDecision.reason.ifBlank { "Iski permission required hai." }
-                }
-                startNewAssistantVoiceTurn()
-                addRafelVoiceMessage(response)
-                return VoiceFallbackReplyResult(
-                    spokenText = response,
-                    source = "DEVICE_TOOL",
-                    isError = false
+                    spokenText = outcome.replyText,
+                    source = outcome.source,
+                    isError = outcome.isError
                 )
             }
         }
@@ -682,7 +729,7 @@ class RafelConversationManager private constructor(private val appContext: Conte
             )
         }
 
-        // 2. Query real Gemini REST API with unified history, memory, and preferences
+        // 2. Query real Gemini REST API with unified history, memory, preferences, and function calling
         val manager = aiModelManager
         val effectiveKey = apiKey.ifBlank { manager.resolveEffectiveApiKey() }
         val proxyOperational = com.example.ai.security.GeminiSecureGateway.isBackendProxyOperational()
@@ -690,7 +737,13 @@ class RafelConversationManager private constructor(private val appContext: Conte
         val recentTopic = history.takeLast(2).joinToString(" ") { it.text }
         val relevantMemPrompt = memoryManager.formatRelevantMemoryPrompt(clean, recentTopic)
         val activeRulesPrompt = buildActiveRulesAndPreferencesPrompt(clean)
-        val enableSearchGrounding = VoiceConfig.isGoogleSearchGroundingEnabled(appContext) &&
+        val restToolBundle = if (shouldAttachRestTools(clean, classifiedIntent.intent)) {
+            buildRestToolExecutor(toolEngine, source = "voice_fallback", prompt = clean)
+        } else {
+            null
+        }
+        val enableSearchGrounding = restToolBundle == null &&
+            VoiceConfig.isGoogleSearchGroundingEnabled(appContext) &&
             manager.healthMonitor.isOnline.value
 
         if ((effectiveKey.isNotBlank() || proxyOperational) &&
@@ -705,7 +758,9 @@ class RafelConversationManager private constructor(private val appContext: Conte
                         newPrompt = clean,
                         relevantMemorySummary = relevantMemPrompt,
                         enableSearchGrounding = enableSearchGrounding,
-                        activeRulesPrompt = activeRulesPrompt
+                        activeRulesPrompt = activeRulesPrompt,
+                        functionDeclarations = restToolBundle?.first,
+                        onExecuteFunctionCall = restToolBundle?.second
                     )
                 }
             } ?: Result.failure(java.util.concurrent.TimeoutException("Voice fallback REST timed out after 25000ms"))
@@ -806,113 +861,69 @@ class RafelConversationManager private constructor(private val appContext: Conte
         }
     }
 
-    private suspend fun handleChatToolAction(
+    private data class UnifiedMappedActionOutcome(
+        val handled: Boolean,
+        val replyText: String = "",
+        val source: String = "DEVICE_TOOL",
+        val isError: Boolean = false
+    )
+
+    private suspend fun executeUnifiedMappedAction(
         transcript: String,
         intentResult: SemanticIntentResult,
-        toolEngine: ToolExecutionEngine
-    ): Boolean {
+        toolEngine: ToolExecutionEngine,
+        source: String
+    ): UnifiedMappedActionOutcome {
         buildClarificationPrompt(intentResult)?.let { clarify ->
-            addRafelTextMessage(clarify)
-            return true
+            return UnifiedMappedActionOutcome(
+                handled = true,
+                replyText = clarify,
+                source = "DEVICE_TOOL_CLARIFICATION",
+                isError = false
+            )
         }
-        val (toolName, toolArgs) = mapIntentToTool(intentResult) ?: return false
+        val (toolName, rawArgs) = mapIntentToTool(intentResult)
+            ?: return UnifiedMappedActionOutcome(handled = false)
 
+        val toolArgs = if (intentResult.intent == AssistantIntent.CAMERA_SNAPSHOT && !rawArgs.containsKey("question")) {
+            buildJsonObject {
+                rawArgs.forEach { (k, v) -> put(k, v) }
+                put("question", transcript)
+            }
+        } else {
+            rawArgs
+        }
+
+        val turnIdPrefix = if (source == "voice_fallback") "voice_fallback" else "text"
         val turnContext = UserTurnContext(
-            userTurnId = "text_${System.currentTimeMillis()}",
+            userTurnId = "${turnIdPrefix}_${System.currentTimeMillis()}",
             transcript = transcript,
-            toolCallId = "call_text_${System.currentTimeMillis()}"
+            toolCallId = "call_${turnIdPrefix}_${System.currentTimeMillis()}"
         )
-
-        val safetyDecision = ToolSafetyGate.evaluate(
-            toolName = toolName,
-            args = toolArgs,
-            turnContext = turnContext
-        )
-
-        if (!safetyDecision.allowed) {
-            val reason = if (safetyDecision.reason.isNotBlank()) {
-                safetyDecision.reason
-            } else {
-                "Iski security permission required hai."
-            }
-            addRafelTextMessage(reason)
-            return true
-        }
-
-        // Special Chat Mode Multimodal Camera Snapshot Q&A
-        if (intentResult.intent == AssistantIntent.CAMERA_SNAPSHOT) {
-            val cameraMgr = com.example.camera.CameraVisionManager.getInstance(appContext)
-            if (!cameraMgr.hasCameraPermission()) {
-                addRafelTextMessage("Camera Vision use karne ke liye Camera permission allow karo.")
-                return true
-            }
-            val existingFrame = cameraMgr.latestFrameBase64Flow.value
-            val frameBase64 = if (!existingFrame.isNullOrBlank() &&
-                cameraMgr.isVisionActiveFlow.value &&
-                System.currentTimeMillis() - cameraMgr.lastFrameTimestampFlow.value <= 4000L
-            ) {
-                existingFrame
-            } else {
-                kotlinx.coroutines.suspendCancellableCoroutine<String?> { cont ->
-                    val status = cameraMgr.captureSnapshot { captured ->
-                        if (cont.isActive) cont.resumeWith(Result.success(captured))
-                    }
-                    if (status.startsWith("PERMISSION_REQUIRED") && cont.isActive) {
-                        cont.resumeWith(Result.success(null))
-                    } else {
-                        scope.launch {
-                            kotlinx.coroutines.delay(3500L)
-                            if (cont.isActive) {
-                                cont.resumeWith(Result.success(cameraMgr.latestFrameBase64Flow.value))
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (frameBase64.isNullOrBlank()) {
-                addRafelTextMessage("Camera frame capture nahi ho paya. Kripya Camera Vision on karke dobara poochho.")
-                return true
-            }
-
-            val liveMgr = com.example.RafelForegroundService.activeService?.liveSessionManager
-            if (liveMgr != null && liveMgr.isConnected()) {
-                liveMgr.sendImageFrame(frameBase64)
-            }
-            val effectiveKey = aiModelManager.resolveEffectiveApiKey()
-            val visionRes = withContext(Dispatchers.IO) {
-                withTimeoutOrNull(25000L) {
-                    resolveTextClient().generateMultimodalResponse(
-                        apiKey = effectiveKey,
-                        prompt = transcript,
-                        base64Jpeg = frameBase64,
-                        relevantMemorySummary = memoryManager.formatRelevantMemoryPrompt(transcript, "")
-                    )
-                }
-            } ?: Result.failure(java.util.concurrent.TimeoutException("Vision cloud generation timed out after 25000ms"))
-            val reply = visionRes.getOrNull()?.takeIf { it.isNotBlank() }
-                ?: "Camera snapshot capture ho gaya hai, lekin live visual analysis ke liye internet aur Gemini API key chahiye."
-            addRafelTextMessage(reply)
-            return true
-        }
 
         val actionResult = toolEngine.executeStructured(toolName, toolArgs, turnContext)
         val execResult = actionResult.rawOutput
 
-        // Clipboard Smart Transform (Translate / Formal Email) when requested in Chat Mode
+        // Clipboard Smart Transform (Translate / Formal Email) shared across Chat & Voice Fallback
         if (intentResult.intent == AssistantIntent.READ_CLIPBOARD &&
-            execResult.startsWith("CLIPBOARD_TEXT:") &&
-            !intentResult.secondaryData.isNullOrBlank()
+            execResult.startsWith("CLIPBOARD_TEXT:")
         ) {
             val clipText = execResult.removePrefix("CLIPBOARD_TEXT:").trim()
             val effectiveKey = aiModelManager.resolveEffectiveApiKey()
-            val instruction = when (intentResult.secondaryData) {
-                "translate_en" -> "Translate the following clipboard text cleanly into natural English:\n\n$clipText"
-                "translate_hi" -> "Translate the following clipboard text cleanly into natural Hindi/Hinglish:\n\n$clipText"
-                "formal_email" -> "Convert the following clipboard text into a polite, well-structured formal email draft:\n\n$clipText"
+            val transformKind = intentResult.target ?: intentResult.secondaryData
+            val instruction = when (transformKind) {
+                "translate:english", "translate_en" ->
+                    "Translate the following clipboard text cleanly into natural English:\n\n$clipText"
+                "translate:hindi", "translate_hi" ->
+                    "Translate the following clipboard text cleanly into natural Hindi/Hinglish:\n\n$clipText"
+                "rewrite_formal_email", "formal_email" ->
+                    "Convert the following clipboard text into a polite, well-structured formal email draft:\n\n$clipText"
                 else -> null
             }
-            if (instruction != null && effectiveKey.isNotBlank() && aiModelManager.healthMonitor.isOnline.value) {
+            if (instruction != null &&
+                (effectiveKey.isNotBlank() || geminiTextClientOverride != null || com.example.ai.security.GeminiSecureGateway.isBackendProxyOperational()) &&
+                aiModelManager.healthMonitor.isOnline.value
+            ) {
                 val res = withContext(Dispatchers.IO) {
                     withTimeoutOrNull(25000L) {
                         resolveTextClient().generateResponse(
@@ -924,15 +935,66 @@ class RafelConversationManager private constructor(private val appContext: Conte
                 } ?: Result.failure(java.util.concurrent.TimeoutException("Clipboard transform timed out after 25000ms"))
                 val transformed = res.getOrNull()?.trim()
                 if (!transformed.isNullOrBlank()) {
-                    addRafelTextMessage(transformed)
-                    return true
+                    return UnifiedMappedActionOutcome(
+                        handled = true,
+                        replyText = transformed,
+                        source = "DEVICE_TOOL",
+                        isError = false
+                    )
                 }
             }
         }
 
-        val friendlyResponse = formatToolConfirmation(intentResult.intent, intentResult.target, execResult, actionResult)
-        addRafelTextMessage(friendlyResponse)
+        val response = when (actionResult.status) {
+            ActionStatus.FAILED, ActionStatus.NEEDS_PERMISSION -> {
+                ToolSelfRecovery.buildHonestFailureExplanation(
+                    toolName = toolName,
+                    result = actionResult,
+                    failureReason = null
+                )
+            }
+            else -> formatToolConfirmation(intentResult.intent, intentResult.target, execResult, actionResult)
+        }
+        return UnifiedMappedActionOutcome(
+            handled = true,
+            replyText = response,
+            source = "DEVICE_TOOL",
+            isError = actionResult.status == ActionStatus.FAILED || actionResult.status == ActionStatus.NEEDS_PERMISSION
+        )
+    }
+
+    private suspend fun handleChatToolAction(
+        transcript: String,
+        intentResult: SemanticIntentResult,
+        toolEngine: ToolExecutionEngine
+    ): Boolean {
+        val outcome = executeUnifiedMappedAction(
+            transcript = transcript,
+            intentResult = intentResult,
+            toolEngine = toolEngine,
+            source = "chat"
+        )
+        if (!outcome.handled) return false
+        addRafelTextMessage(outcome.replyText)
         return true
+    }
+
+    /**
+     * Delivers the resumed execution result (or Hindi denial message) back into the active
+     * Chat/Voice timeline once a permission prompt or Android Settings screen returns.
+     */
+    fun handleResumedToolOutcome(outcome: ResumedToolExecutionOutcome) {
+        val msgText = outcome.userMessageHindi.trim()
+        if (msgText.isBlank()) return
+        val isVoiceSource = outcome.request.source.contains("voice", ignoreCase = true) ||
+            outcome.request.source.contains("live", ignoreCase = true)
+        if (isVoiceSource) {
+            startNewAssistantVoiceTurn()
+            addRafelVoiceMessage(msgText)
+            RafelForegroundService.activeService?.speakOffline(msgText)
+        } else {
+            addRafelTextMessage(msgText)
+        }
     }
 
     /**
@@ -954,9 +1016,72 @@ class RafelConversationManager private constructor(private val appContext: Conte
         return outcome.spokenText.ifBlank { "Kuch sunai nahi diya." }
     }
 
+    private fun isShortPendingConfirmation(text: String): Boolean {
+        val norm = text.trim().lowercase(java.util.Locale.ROOT)
+        return norm in setOf(
+            "ok", "okay", "haan", "han", "yes", "confirm", "kar do", "kardo",
+            "theek hai", "thik hai", "bhej do", "laga do", "हां", "ठीक है", "कर दो"
+        )
+    }
+
+    private fun shouldAttachRestTools(prompt: String, intent: AssistantIntent): Boolean {
+        if (intent == AssistantIntent.GREETING ||
+            intent == AssistantIntent.CAPABILITY_QUERY ||
+            intent == AssistantIntent.CANCEL_ACTION ||
+            intent == AssistantIntent.STOP_LISTENING
+        ) {
+            return false
+        }
+        val classified = AssistantIntentRouter.classifyIntent(prompt)
+        if (classified.explicitAction || isActionIntent(classified.intent)) return true
+        if (AssistantIntentRouter.isCasualConversationalText(prompt)) return false
+        val lower = prompt.lowercase(java.util.Locale.ROOT)
+        val hasDeviceKeyword = listOf(
+            "contact", "number", "call", "whatsapp", "sms", "message", "mail", "email",
+            "torch", "flashlight", "volume", "brightness", "roshni", "alarm", "timer",
+            "reminder", "note", "memory", "yaad", "battery", "storage", "network",
+            "wifi", "bluetooth", "dnd", "silent", "hotspot", "rotate", "camera", "gallery",
+            "photo", "location", "map", "browser", "clipboard", "expense", "kharch",
+            "hisab", "routine", "briefing", "rule", "macro", "qr", "scan", "settings",
+            "screen", "whiteboard", "sos", "sim", "kholo", "banao", "dikhao", "chalao",
+            "lagao", "batao", "karo", "padho", "likho", "bhejo", "dabao", "tap", "click", "type", "swipe",
+            "नंबर", "कॉल", "मैसेज", "बैटरी", "टॉर्च", "अलार्म", "टाइमर", "रिमाइंडर", "नोट",
+            "खोलो", "बनाओ", "दिखाओ", "चलाओ", "लगाओ", "पढ़ो", "लिखो", "भेजो", "दबाओ", "टैप", "टाइप", "स्वाइप"
+        ).any { lower.contains(it) }
+        if (AssistantIntentRouter.isInformationalHowOrWhatQuestion(prompt) && !hasDeviceKeyword) {
+            return false
+        }
+        return true
+    }
+
+    private fun buildRestToolExecutor(
+        toolEngine: ToolExecutionEngine?,
+        source: String,
+        prompt: String
+    ): Pair<JsonObject, suspend (String, JsonObject) -> String>? {
+        if (toolEngine == null) return null
+        val callCounter = java.util.concurrent.atomic.AtomicInteger(0)
+        val sharedExecuted = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+        val sharedConsumed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val baseTurnId = "${source}_${System.currentTimeMillis()}"
+        val executor: suspend (String, JsonObject) -> String = { fnName, fnArgs ->
+            val idx = callCounter.incrementAndGet()
+            val turnCtx = UserTurnContext(
+                userTurnId = baseTurnId,
+                transcript = prompt,
+                toolCallId = "call_${source}_${idx}_${System.currentTimeMillis()}",
+                consumedFlag = sharedConsumed,
+                executedToolCallIds = sharedExecuted
+            )
+            toolEngine.execute(fnName, fnArgs, turnCtx)
+        }
+        return RafelToolDeclarations.restSafeToolsJson to executor
+    }
+
     private fun isActionIntent(intent: AssistantIntent): Boolean {
         return when (intent) {
             AssistantIntent.OPEN_APP,
+            AssistantIntent.SEARCH_CONTACTS,
             AssistantIntent.CALL_CONTACT,
             AssistantIntent.SEND_WHATSAPP,
             AssistantIntent.SEND_SMS,
@@ -1023,6 +1148,12 @@ class RafelConversationManager private constructor(private val appContext: Conte
                 val targetApp = intentResult.target ?: "Settings"
                 Pair("openApp", buildJsonObject {
                     put("appName", targetApp)
+                })
+            }
+            AssistantIntent.SEARCH_CONTACTS -> {
+                val query = intentResult.target ?: return null
+                Pair("searchContacts", buildJsonObject {
+                    put("query", query)
                 })
             }
             AssistantIntent.CALL_CONTACT -> {
@@ -1120,6 +1251,34 @@ class RafelConversationManager private constructor(private val appContext: Conte
                         val clickText = intentResult.secondaryData
                         if (clickText.isNullOrBlank()) null
                         else Pair("clickTextOnScreen", buildJsonObject { put("text", clickText) })
+                    }
+                    "show_numbers" -> Pair("performAccessibilityAction", buildJsonObject { put("actionType", "show_numbers") })
+                    "hide_numbers" -> Pair("performAccessibilityAction", buildJsonObject { put("actionType", "hide_numbers") })
+                    "tap_number" -> {
+                        val num = intentResult.secondaryData?.toIntOrNull() ?: return null
+                        Pair("performAccessibilityAction", buildJsonObject {
+                            put("actionType", "tap_number")
+                            put("elementNumber", num)
+                        })
+                    }
+                    "type_text" -> {
+                        val rawSec = intentResult.secondaryData ?: return null
+                        if (rawSec.contains(":::")) {
+                            val parts = rawSec.split(":::", limit = 2)
+                            val fieldNum = parts[0].toIntOrNull()
+                            val textVal = parts.getOrNull(1).orEmpty()
+                            if (textVal.isBlank()) null
+                            else Pair("performAccessibilityAction", buildJsonObject {
+                                put("actionType", "type_text")
+                                put("targetText", textVal)
+                                if (fieldNum != null && fieldNum > 0) put("elementNumber", fieldNum)
+                            })
+                        } else {
+                            Pair("performAccessibilityAction", buildJsonObject {
+                                put("actionType", "type_text")
+                                put("targetText", rawSec)
+                            })
+                        }
                     }
                     "accessibility_nav" -> Pair("performAccessibilityAction", buildJsonObject { put("actionType", intentResult.secondaryData ?: "back") })
                     else -> null

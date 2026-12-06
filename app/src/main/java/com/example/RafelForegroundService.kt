@@ -145,6 +145,26 @@ class RafelForegroundService : Service() {
         fun isMicActive(): Boolean = activeService?.isMicRunning() == true
 
         fun isPlaybackActive(): Boolean = activeService?.playbackManager?.isSpeaking() == true
+
+        /**
+         * Executes an instant local hands-free command triggered from the Floating Orb
+         * (e.g., "numbers dikhao", "go back", "scroll down", "read screen text") via the
+         * unified fast-path pipeline with voice feedback.
+         */
+        fun executeQuickHandsFreeCommand(commandText: String) {
+            val svc = activeService ?: return
+            svc.serviceScope.launch {
+                val conv = com.example.conversation.RafelConversationManager.getInstance(svc)
+                val outcome = conv.generateVoiceFallbackReply(
+                    transcript = commandText,
+                    apiKey = svc.getGeminiApiKey(),
+                    toolEngine = svc.toolEngine
+                )
+                if (outcome.spokenText.isNotBlank()) {
+                    _messages.value = (_messages.value + "Rafel: ${outcome.spokenText}").takeLast(50)
+                }
+            }
+        }
     }
 
     override fun onCreate() {

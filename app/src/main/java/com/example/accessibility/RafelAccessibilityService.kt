@@ -4,18 +4,33 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.graphics.Path
 import android.graphics.Rect
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.lang.ref.WeakReference
 
 /**
+ * Interactive UI node indexed for hands-free "Tap by Number" screen control.
+ */
+data class ScreenElementNode(
+    val index: Int,
+    val label: String,
+    val bounds: Rect,
+    val isEditable: Boolean = false,
+    val isClickable: Boolean = true
+)
+
+/**
  * Accessibility Service for Rafel Assistant.
- * Provides accessibility capabilities for screen navigation.
- * Note: Automated sending of messages without explicit user tap is disabled by design.
- * Message preview is shown and the user must manually tap Send in WhatsApp / messaging apps.
+ * Provides accessibility capabilities for screen navigation, hands-free Tap-by-Number indexing,
+ * and on-screen text entry.
+ * Note: Automated sending of messages without explicit user tap is disabled by design unless opted in.
  */
 class RafelAccessibilityService : AccessibilityService() {
 
@@ -38,8 +53,217 @@ class RafelAccessibilityService : AccessibilityService() {
         @Volatile
         private var instanceRef: WeakReference<RafelAccessibilityService>? = null
 
+        private val _indexedScreenElements = MutableStateFlow<List<ScreenElementNode>>(emptyList())
+        val indexedScreenElementsFlow: StateFlow<List<ScreenElementNode>> = _indexedScreenElements.asStateFlow()
+
+        private val _isNumberOverlayVisible = MutableStateFlow(false)
+        val isNumberOverlayVisibleFlow: StateFlow<Boolean> = _isNumberOverlayVisible.asStateFlow()
+
+        @Volatile
+        private var lastAutoScanTimestampMs: Long = 0L
+
         val instance: RafelAccessibilityService?
             get() = instanceRef?.get()
+
+        /**
+         * Pure deterministic sorter and deduplicator for Tap-by-Number badges.
+         * Orders visible interactive nodes top-to-bottom (in 48px row bands), then left-to-right,
+         * removes overlapping duplicate containers, and assigns 1-based badge numbers.
+         */
+        fun sortAndIndexCandidates(
+            candidates: List<ScreenElementNode>,
+            maxCount: Int = 45
+        ): List<ScreenElementNode> {
+            val valid = candidates.filter { el ->
+                val b = el.bounds
+                !b.isEmpty && b.width() >= 12 && b.height() >= 12 && b.right > 0 && b.bottom > 0
+            }
+            val sorted = valid.sortedWith(
+                compareBy<ScreenElementNode>({ it.bounds.top / 48 }, { it.bounds.left }, { it.bounds.top })
+            )
+            val deduped = mutableListOf<ScreenElementNode>()
+            for (el in sorted) {
+                val cx = el.bounds.centerX()
+                val cy = el.bounds.centerY()
+                val duplicate = deduped.any { existing ->
+                    kotlin.math.abs(existing.bounds.centerX() - cx) <= 24 &&
+                        kotlin.math.abs(existing.bounds.centerY() - cy) <= 24
+                }
+                if (!duplicate) {
+                    deduped.add(el)
+                    if (deduped.size >= maxCount) break
+                }
+            }
+            return deduped.mapIndexed { idx, node ->
+                node.copy(index = idx + 1)
+            }
+        }
+
+        fun scanInteractiveElements(): List<ScreenElementNode> {
+            val inst = instance ?: return emptyList()
+            val root = inst.rootInActiveWindow ?: return emptyList()
+            val rawCandidates = mutableListOf<ScreenElementNode>()
+            collectInteractiveNodes(root, rawCandidates, depth = 0)
+            val indexed = sortAndIndexCandidates(rawCandidates)
+            _indexedScreenElements.value = indexed
+            return indexed
+        }
+
+        private fun collectInteractiveNodes(
+            node: AccessibilityNodeInfo?,
+            out: MutableList<ScreenElementNode>,
+            depth: Int
+        ) {
+            if (node == null || depth > 28 || out.size >= 160) return
+            if (node.isPassword || !node.isVisibleToUser) return
+
+            val bounds = Rect()
+            node.getBoundsInScreen(bounds)
+            val isInteractive = node.isClickable || node.isEditable || node.isCheckable
+            if (isInteractive && !bounds.isEmpty && bounds.width() >= 16 && bounds.height() >= 16) {
+                val label = resolveElementLabel(node)
+                out.add(
+                    ScreenElementNode(
+                        index = 0,
+                        label = label,
+                        bounds = bounds,
+                        isEditable = node.isEditable,
+                        isClickable = node.isClickable || node.isCheckable
+                    )
+                )
+            }
+
+            val count = node.childCount
+            for (i in 0 until count) {
+                collectInteractiveNodes(node.getChild(i), out, depth + 1)
+            }
+        }
+
+        private fun resolveElementLabel(node: AccessibilityNodeInfo): String {
+            val directText = node.text?.toString()?.trim().orEmpty()
+            if (directText.isNotBlank()) return directText.take(40)
+            val desc = node.contentDescription?.toString()?.trim().orEmpty()
+            if (desc.isNotBlank()) return desc.take(40)
+            val childLabels = mutableListOf<String>()
+            for (i in 0 until node.childCount.coerceAtMost(6)) {
+                val child = node.getChild(i) ?: continue
+                if (child.isPassword) continue
+                val t = child.text?.toString()?.trim().orEmpty()
+                val d = child.contentDescription?.toString()?.trim().orEmpty()
+                if (t.isNotBlank()) childLabels.add(t)
+                else if (d.isNotBlank()) childLabels.add(d)
+            }
+            if (childLabels.isNotEmpty()) return childLabels.joinToString(" ").take(40)
+            return if (node.isEditable) "Text field" else "Item"
+        }
+
+        fun showScreenNumbers(): String {
+            if (instance == null) {
+                return "ACCESSIBILITY_OFF: Accessibility Service OFF hai. Screen numbers dikhane ke liye Android Settings mein 'Rafel Automation' ON karein."
+            }
+            val elements = scanInteractiveElements()
+            if (elements.isEmpty()) {
+                _isNumberOverlayVisible.value = false
+                return "EMPTY: Is screen par koi clickable item number karne ke liye nahi mila."
+            }
+            _isNumberOverlayVisible.value = true
+            runCatching { com.example.RafelForegroundService.showFloating() }
+            val preview = elements.take(6).joinToString(", ") { "#${it.index} ${it.label}" }
+            return "SUCCESS: Screen par ${elements.size} clickable items ko 1 se ${elements.size} tak number kar diya hai ($preview). Kisi bhi number par tap karne ke liye bolein 'number X dabao'."
+        }
+
+        fun hideScreenNumbers(): String {
+            _isNumberOverlayVisible.value = false
+            _indexedScreenElements.value = emptyList()
+            return "SUCCESS: Screen numbers overlay hata diya gaya hai."
+        }
+
+        fun tapElementByNumber(number: Int, textToType: String? = null): String {
+            val inst = instance
+                ?: return "ACCESSIBILITY_OFF: Accessibility Service OFF hai. Number tap karne ke liye 'Rafel Automation' ON karein."
+            if (number <= 0) {
+                return "ERROR: Valid screen number batayein (1 ya usse bada)."
+            }
+            val currentList = _indexedScreenElements.value.ifEmpty { scanInteractiveElements() }
+            if (currentList.isEmpty()) {
+                return "FAILED: Screen par koi clickable items nahi mile. Pehle 'numbers dikhao' bolein."
+            }
+            val target = currentList.firstOrNull { it.index == number }
+                ?: return "FAILED: Screen par number #$number nahi mila (कुल ${currentList.size} items available hain)."
+
+            val clicked = dispatchGestureClick(target.bounds.centerX().toFloat(), target.bounds.centerY().toFloat())
+            if (!clicked) {
+                return "FAILED: Number #$number (${target.label}) par tap gesture dispatch nahi ho paya."
+            }
+
+            if (!textToType.isNullOrBlank()) {
+                val root = inst.rootInActiveWindow
+                val editableAtBounds = findEditableNodeAtBounds(root, target.bounds, 0)
+                    ?: root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                    ?: findFirstEditableNode(root, 0)
+                if (editableAtBounds != null) {
+                    val args = android.os.Bundle().apply {
+                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, textToType)
+                    }
+                    if (editableAtBounds.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                        return "SUCCESS: Number #$number (${target.label}) mein \"$textToType\" type kar diya."
+                    }
+                }
+                return "PARTIAL_SUCCESS: Number #$number (${target.label}) par tap kar diya, lekin text field focus/type verify nahi hua."
+            }
+
+            // Refresh or hide badges cleanly after tapping
+            if (_isNumberOverlayVisible.value) {
+                Handler(Looper.getMainLooper()).postDelayed({
+                    if (_isNumberOverlayVisible.value) {
+                        scanInteractiveElements()
+                    }
+                }, 450L)
+            }
+            return "SUCCESS: Number #$number (${target.label}) par tap kar diya."
+        }
+
+        fun typeTextOnScreenWithField(text: String, fieldNumber: Int? = null): String {
+            if (instance == null) {
+                return "ACCESSIBILITY_OFF: Accessibility Service OFF hai. Screen par type karne ke liye 'Rafel Automation' ON karein."
+            }
+            val cleanText = text.trim()
+            if (cleanText.isBlank()) {
+                return "ERROR: Type karne ke liye text khaali hai."
+            }
+            if (fieldNumber != null && fieldNumber > 0) {
+                return tapElementByNumber(fieldNumber, textToType = cleanText)
+            }
+            val typed = typeTextOnScreen(cleanText)
+            return if (typed) {
+                "SUCCESS: Active input field mein \"$cleanText\" type kar diya."
+            } else {
+                "FAILED: Screen par koi active editable text box nahi mila. Pehle kisi input box par tap karein ya 'numbers dikhao' bolein."
+            }
+        }
+
+        private fun findEditableNodeAtBounds(
+            node: AccessibilityNodeInfo?,
+            targetBounds: Rect,
+            depth: Int
+        ): AccessibilityNodeInfo? {
+            if (node == null || depth > 25) return null
+            if (node.isEditable && node.isVisibleToUser && !node.isPassword) {
+                val b = Rect()
+                node.getBoundsInScreen(b)
+                if (Rect.intersects(b, targetBounds)) return node
+            }
+            for (i in 0 until node.childCount) {
+                val found = findEditableNodeAtBounds(node.getChild(i), targetBounds, depth + 1)
+                if (found != null) return found
+            }
+            return null
+        }
+
+        internal fun setIndexedElementsForTesting(elements: List<ScreenElementNode>, visible: Boolean) {
+            _indexedScreenElements.value = elements
+            _isNumberOverlayVisible.value = visible
+        }
 
         fun dispatchGestureClick(x: Float, y: Float): Boolean {
             val inst = instance ?: return false
@@ -199,7 +423,28 @@ class RafelAccessibilityService : AccessibilityService() {
                 }
                 "scroll_down", "down" -> performScroll(inst, forward = true)
                 "scroll_up", "up" -> performScroll(inst, forward = false)
+                "scroll_left", "swipe_left" -> performHorizontalSwipe(inst, swipeLeft = true)
+                "scroll_right", "swipe_right" -> performHorizontalSwipe(inst, swipeLeft = false)
                 else -> "ERROR: Unknown accessibility gesture '$action'."
+            }
+        }
+
+        private fun performHorizontalSwipe(inst: AccessibilityService, swipeLeft: Boolean): String {
+            val metrics = inst.resources.displayMetrics
+            val cy = metrics.heightPixels * 0.5f
+            val startX = if (swipeLeft) metrics.widthPixels * 0.80f else metrics.widthPixels * 0.20f
+            val endX = if (swipeLeft) metrics.widthPixels * 0.20f else metrics.widthPixels * 0.80f
+            val path = Path().apply {
+                moveTo(startX, cy)
+                lineTo(endX, cy)
+            }
+            val gesture = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0, 240))
+                .build()
+            return if (inst.dispatchGesture(gesture, null, null)) {
+                if (swipeLeft) "SUCCESS: Swiped left." else "SUCCESS: Swiped right."
+            } else {
+                "ERROR: Unable to swipe current screen."
             }
         }
 
@@ -333,7 +578,7 @@ class RafelAccessibilityService : AccessibilityService() {
             if (entryNode == null) return false
             val expectedClean = expectedDraft.trim()
             if (expectedClean.isBlank()) return false
-            if (entryNode.isShowingHintText) return false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && entryNode.isShowingHintText) return false
 
             val currentText = entryNode.text?.toString()?.trim().orEmpty()
             if (currentText.isBlank()) return false
@@ -353,7 +598,7 @@ class RafelAccessibilityService : AccessibilityService() {
          */
         fun isEntryNodeCleared(entryNode: AccessibilityNodeInfo?, sentDraft: String): Boolean {
             if (entryNode == null) return false
-            if (entryNode.isShowingHintText) return true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && entryNode.isShowingHintText) return true
             val currentText = entryNode.text?.toString()?.trim().orEmpty()
             if (currentText.isBlank()) return true
             if (currentText.lowercase() in WHATSAPP_PLACEHOLDER_HINTS) return true
@@ -724,12 +969,16 @@ class RafelAccessibilityService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
+        _isNumberOverlayVisible.value = false
+        _indexedScreenElements.value = emptyList()
         instanceRef?.clear()
         instanceRef = null
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
+        _isNumberOverlayVisible.value = false
+        _indexedScreenElements.value = emptyList()
         instanceRef?.clear()
         instanceRef = null
         super.onDestroy()
@@ -738,6 +987,19 @@ class RafelAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         // Auto-send is NEVER triggered passively on random accessibility events;
         // it runs only on explicit user send commands with opt-in permission.
+        if (_isNumberOverlayVisible.value && event != null) {
+            val type = event.eventType
+            if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+                type == AccessibilityEvent.TYPE_VIEW_SCROLLED
+            ) {
+                val now = System.currentTimeMillis()
+                if (now - lastAutoScanTimestampMs >= 450L) {
+                    lastAutoScanTimestampMs = now
+                    runCatching { scanInteractiveElements() }
+                }
+            }
+        }
     }
 
     override fun onInterrupt() {

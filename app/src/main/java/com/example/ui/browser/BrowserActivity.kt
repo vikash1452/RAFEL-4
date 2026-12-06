@@ -87,8 +87,7 @@ class BrowserActivity : ComponentActivity() {
                     putExtra(EXTRA_URL, safe)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-                context.startActivity(intent)
-                true
+                com.example.phone.PhoneControlManager.startActivitySafe(context, intent)
             } catch (_: Exception) {
                 false
             }

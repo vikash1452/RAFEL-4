@@ -48,16 +48,19 @@ class ReminderScheduler(private val context: Context) {
     suspend fun scheduleReminder(
         title: String,
         triggerAtMillis: Long? = null,
-        delayMinutes: Int? = null
+        delayMinutes: Int? = null,
+        timeText: String? = null
     ): String {
         val cleanTitle = title.trim()
         if (cleanTitle.isBlank()) {
             return "ERROR: Please specify what to remind you about."
         }
         val now = System.currentTimeMillis()
+        val parsedTextMillis = timeText?.takeIf { it.isNotBlank() }?.let { parseTimeExpression(it, now) }
         val resolvedTriggerMs = when {
             triggerAtMillis != null && triggerAtMillis > now -> triggerAtMillis
             delayMinutes != null && delayMinutes > 0 -> now + (delayMinutes * 60_000L)
+            parsedTextMillis != null && parsedTextMillis > now -> parsedTextMillis
             else -> return "NEEDS_CLARIFICATION: '$cleanTitle' ka reminder kis samay ya kitne minute baad set karna hai?"
         }
 
@@ -257,6 +260,55 @@ class ReminderScheduler(private val context: Context) {
                 set(java.util.Calendar.MILLISECOND, 0)
             }
             if (cal.timeInMillis <= nowMillis) {
+                cal.add(java.util.Calendar.DAY_OF_YEAR, 1)
+            }
+            return cal.timeInMillis
+        }
+
+        fun parseTimeExpression(timeText: String, nowMillis: Long = System.currentTimeMillis()): Long? {
+            val lower = timeText.trim().lowercase(Locale.ROOT)
+            if (lower.isBlank()) return null
+
+            // 1. Relative minutes / hours: "in 10 minutes", "15 min baad", "2 hours", "1 ghanta"
+            Regex("""(\d+(?:\.\d+)?)\s*(?:minutes?|mins?|min|मिनट)\b""")
+                .find(lower)?.let { m ->
+                    val mins = m.groupValues[1].toDoubleOrNull() ?: return@let
+                    if (mins > 0) return nowMillis + (mins * 60_000L).toLong()
+                }
+            Regex("""(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|hr|ghante?|ghanta|घंटे|घंटा)\b""")
+                .find(lower)?.let { m ->
+                    val hrs = m.groupValues[1].toDoubleOrNull() ?: return@let
+                    if (hrs > 0) return nowMillis + (hrs * 3_600_000L).toLong()
+                }
+
+            // 2. Clock time: "5:30 pm", "6 am", "18:30", "subah 7 baje", "shaam 6 baje"
+            val isTomorrow = lower.contains("tomorrow") || lower.contains("kal") || lower.contains("कल")
+            val isMorning = lower.contains("am") || lower.contains("subah") || lower.contains("morning") || lower.contains("सुबह")
+            val isEveningOrNight = lower.contains("pm") || lower.contains("shaam") || lower.contains("sham") ||
+                lower.contains("evening") || lower.contains("night") || lower.contains("raat") ||
+                lower.contains("शाम") || lower.contains("रात") || lower.contains("dopahar")
+
+            val timeMatch = Regex("""(\d{1,2})(?::(\d{2}))?\s*(am|pm|baje|बजे)?""").find(lower) ?: return null
+            var hour = timeMatch.groupValues[1].toIntOrNull() ?: return null
+            val minute = timeMatch.groupValues[2].toIntOrNull() ?: 0
+            if (hour !in 0..23 || minute !in 0..59) return null
+
+            if (isEveningOrNight && hour in 1..11) {
+                hour += 12
+            } else if (isMorning && hour == 12) {
+                hour = 0
+            }
+
+            val cal = java.util.Calendar.getInstance().apply {
+                timeInMillis = nowMillis
+                set(java.util.Calendar.HOUR_OF_DAY, hour)
+                set(java.util.Calendar.MINUTE, minute)
+                set(java.util.Calendar.SECOND, 0)
+                set(java.util.Calendar.MILLISECOND, 0)
+            }
+            if (isTomorrow) {
+                cal.add(java.util.Calendar.DAY_OF_YEAR, 1)
+            } else if (cal.timeInMillis <= nowMillis) {
                 cal.add(java.util.Calendar.DAY_OF_YEAR, 1)
             }
             return cal.timeInMillis

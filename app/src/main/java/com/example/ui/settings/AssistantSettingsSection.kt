@@ -51,6 +51,10 @@ internal fun AssistantSettingsSection(
     var bargeInSensitivity by remember { mutableStateOf(VoiceConfig.getBargeInSensitivity(context)) }
     var isProactiveEnabled by remember { mutableStateOf(proactivePrefs.getBoolean("proactive_enabled", true)) }
     var showAddRuleDialog by remember { mutableStateOf(false) }
+    val trustMap by com.example.tools.ToolTrustPreferences.trustStateFlow.collectAsState()
+    LaunchedEffect(Unit) {
+        com.example.tools.ToolTrustPreferences.refresh(context)
+    }
 
     // Local TTS strictly for short voice sample preview in Voice Picker
     var ttsReady by remember { mutableStateOf(false) }
@@ -369,6 +373,56 @@ internal fun AssistantSettingsSection(
                         if (idx < rules.lastIndex) {
                             HorizontalDivider(color = Color.White.copy(alpha = 0.06f))
                         }
+                    }
+                }
+            }
+        }
+
+        // Tool Trust & Auto-Allow Controls
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                SettingsCategoryHeader("TOOL TRUST & AUTO-ALLOW")
+                TextButton(
+                    onClick = {
+                        com.example.tools.ToolTrustPreferences.resetAll(context)
+                        Toast.makeText(context, "Sabhi sensitive actions ab confirmation maangenge", Toast.LENGTH_SHORT).show()
+                    },
+                    modifier = Modifier.testTag("reset_tool_trust_button")
+                ) {
+                    Text("Reset All", color = SettingsGold, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+            }
+            SettingsCard {
+                Text(
+                    text = "By default, Rafel asks confirmation before placing calls or sending messages. Enable per-tool Always Allow only for actions you want hands-free (Emergency SOS is always protected).",
+                    color = Color.White.copy(alpha = 0.68f),
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                com.example.tools.TrustableToolAction.entries.forEachIndexed { idx, action ->
+                    val isAllowed = trustMap[action] == true
+                    val icon = when (action) {
+                        com.example.tools.TrustableToolAction.PHONE_CALL -> Icons.Default.Call
+                        com.example.tools.TrustableToolAction.SEND_SMS -> Icons.Default.Sms
+                        com.example.tools.TrustableToolAction.WHATSAPP_MESSAGE -> Icons.Default.Chat
+                    }
+                    SettingsSwitchRow(
+                        icon = icon,
+                        title = action.displayTitle,
+                        subtitle = action.subtitle,
+                        checked = isAllowed,
+                        onCheckedChange = { enabled ->
+                            com.example.tools.ToolTrustPreferences.setAutoAllowed(context, action, enabled)
+                        },
+                        switchTestTag = "trust_toggle_${action.prefKey}"
+                    )
+                    if (idx < com.example.tools.TrustableToolAction.entries.lastIndex) {
+                        HorizontalDivider(color = Color.White.copy(alpha = 0.07f), modifier = Modifier.padding(vertical = 8.dp))
                     }
                 }
             }

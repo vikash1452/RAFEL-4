@@ -9,6 +9,7 @@ enum class AssistantIntent {
     GREETING,
     CAPABILITY_QUERY,
     CALL_CONTACT,
+    SEARCH_CONTACTS,
     SEND_WHATSAPP,
     SEND_SMS,
     COMPOSE_MESSAGE,
@@ -129,11 +130,12 @@ object AssistantIntentRouter {
         "amazon", "flipkart", "spotify", "rule", "macro", "qr", "barcode", "whiteboard", "vibe",
         "browser", "auto reply", "autoreply", "group", "sos", "emergency",
         "composio", "compogio", "connect", "canet", "link",
+        "number", "numbers", "dabao", "tap", "click", "type", "swipe",
         "कॉल", "फोन", "फ़ोन", "डायल", "व्हाट्सएप", "व्हाट्सऐप", "व्हॉट्सऐप", "व्हॉट्सएप", "वट्सअप", "वाट्सअप", "खोलो", "सर्च", "भेजो", "लिखो", "चलाओ", "लगाओ",
         "अलार्म", "टाइमर", "रिमाइंडर", "नोट", "नोट्स", "ब्लूटूथ", "वाईफाई", "साइलेंट", "बैटरी", "स्टोरेज", "स्क्रॉल",
         "कैमरा", "ब्रीफिंग", "शेड्यूल", "क्लिपबोर्ड", "खर्च", "हिसाब", "ड्राइविंग",
         "नियम", "रूल", "मैक्रो", "क्यूआर", "व्हाइटबोर्ड", "ब्राउज़र", "ऑटो रिप्लाई", "ग्रुप", "एसओएस", "इमरजेंसी",
-        "कनेक्ट", "कंपोजियो", "कम्पोजियो"
+        "कनेक्ट", "कंपोजियो", "कम्पोजियो", "नंबर", "दबाओ", "टैप", "टाइप", "स्वाइप"
     )
 
     private val CONVERSATIONAL_PREFIXES = listOf(
@@ -258,9 +260,12 @@ object AssistantIntentRouter {
 
         // 4B. Action Confirmation / Cancellation
         val confirmPhrases = listOf(
-            "yes", "proceed", "haan", "haan proceed karo", "confirm", "theek hai call karo",
-            "bhej do", "sure", "okay call",
-            "हाँ", "हां", "हाँ करो", "हां करो", "ठीक है कॉल करो", "भेज दो", "कन्फर्म", "आगे बढ़ो"
+            "yes", "proceed", "haan", "haan proceed karo", "haan kar do", "haan kardo",
+            "han kar do", "theek hai kar do", "ok kar do", "okay kar do", "kar do", "kardo",
+            "confirm", "theek hai call karo", "bhej do", "haan bhej do", "haan laga do",
+            "sure", "okay call",
+            "हाँ", "हां", "हाँ करो", "हां करो", "हाँ कर दो", "हां कर दो", "ठीक है कर दो",
+            "ठीक है कॉल करो", "भेज दो", "कन्फर्म", "आगे बढ़ो"
         )
         if (commandClean in confirmPhrases || clean in confirmPhrases) {
             return SemanticIntentResult(
@@ -304,7 +309,7 @@ object AssistantIntentRouter {
         matchCameraVision(commandClean)?.let { return it }
         matchIncomingCallActions(commandClean, raw)?.let { return it }
         matchScreenShare(commandClean, raw)?.let { return it }
-        matchAccessibilityGesture(commandClean)?.let { return it }
+        matchAccessibilityGesture(commandClean, raw)?.let { return it }
 
         // 5B. Alarm, Timer, Notes, Reminders, Long-Term Memory & Expense Tracker
         matchAlarmAndTimer(commandClean, raw)?.let { return it }
@@ -347,6 +352,9 @@ object AssistantIntentRouter {
 
         // 10. Open App (Checked before CallContact so "Phone kholo" or "फ़ोन खोलो" is not misclassified as a call)
         matchOpenApp(commandClean, raw)?.let { return it }
+
+        // 10B. Contact Lookup ("Rahul ka number batao", "search contact Priya")
+        matchContactLookup(commandClean, raw)?.let { return it }
 
         // 11. Call Contact
         matchCallContact(commandClean, raw)?.let { return it }
@@ -1434,7 +1442,126 @@ object AssistantIntentRouter {
         return null
     }
 
-    private fun matchAccessibilityGesture(clean: String): SemanticIntentResult? {
+    private fun matchAccessibilityGesture(clean: String, raw: String = clean): SemanticIntentResult? {
+        // 1. Show / Hide Screen Numbers Overlay ("Tap by Number")
+        val showNumberPhrases = listOf(
+            "show numbers", "show screen numbers", "screen numbers", "show number overlay",
+            "numbers dikhao", "number dikhao", "screen par number dikhao", "screen par numbers dikhao",
+            "screen numbers on", "numbers on karo", "tap by number", "number mode on",
+            "नंबर दिखाओ", "नंबर्स दिखाओ", "स्क्रीन नंबर दिखाओ", "स्क्रीन पर नंबर दिखाओ"
+        )
+        if (showNumberPhrases.any { clean.contains(it) }) {
+            return SemanticIntentResult(
+                intent = AssistantIntent.DEVICE_CONTROL,
+                explicitAction = true,
+                target = "show_numbers",
+                secondaryData = null,
+                confidence = 0.98f,
+                reason = "Explicit Show Screen Numbers (Tap-by-Number) command"
+            )
+        }
+
+        val hideNumberPhrases = listOf(
+            "hide numbers", "hide screen numbers", "clear numbers", "remove numbers",
+            "numbers hatao", "number hatao", "numbers band karo", "number band karo",
+            "screen numbers off", "numbers off karo", "number mode off",
+            "नंबर हटाओ", "नंबर्स हटाओ", "नंबर बंद करो", "स्क्रीन नंबर बंद करो"
+        )
+        if (hideNumberPhrases.any { clean.contains(it) }) {
+            return SemanticIntentResult(
+                intent = AssistantIntent.DEVICE_CONTROL,
+                explicitAction = true,
+                target = "hide_numbers",
+                secondaryData = null,
+                confidence = 0.98f,
+                reason = "Explicit Hide Screen Numbers overlay command"
+            )
+        }
+
+        // 2. Type into a specific numbered field: "number 3 par hello likho" / "3 par hello type karo" / "type hello in number 3"
+        val typeInNumberPatterns = listOf(
+            Regex("^(?:number\\s+|नंबर\\s+)?(\\d{1,2})\\s+(?:number\\s+|नंबर\\s+)?(?:par|pe|me|mein|पर|पे|में)\\s+(.+?)\\s+(?:type\\s+karo|type\\s+kar\\s+do|likho|likh\\s+do|टाइप\\s+करो|लिखो|लिख\\s+दो)$"),
+            Regex("^(?:type|input|enter|लिखो|टाइप\\s+करो)\\s+(.+?)\\s+(?:in|into|on|at)\\s+(?:number\\s+|field\\s+|box\\s+)?(\\d{1,2})$")
+        )
+        typeInNumberPatterns[0].find(clean)?.let { m ->
+            val num = m.groupValues[1].toIntOrNull()
+            val text = m.groupValues[2].trim()
+            if (num != null && num > 0 && text.isNotBlank()) {
+                return SemanticIntentResult(
+                    intent = AssistantIntent.DEVICE_CONTROL,
+                    explicitAction = true,
+                    target = "type_text",
+                    secondaryData = "$num:::$text",
+                    confidence = 0.97f,
+                    reason = "Explicit type text into numbered screen element #$num"
+                )
+            }
+        }
+        typeInNumberPatterns[1].find(clean)?.let { m ->
+            val text = m.groupValues[1].trim()
+            val num = m.groupValues[2].toIntOrNull()
+            if (num != null && num > 0 && text.isNotBlank()) {
+                return SemanticIntentResult(
+                    intent = AssistantIntent.DEVICE_CONTROL,
+                    explicitAction = true,
+                    target = "type_text",
+                    secondaryData = "$num:::$text",
+                    confidence = 0.97f,
+                    reason = "Explicit type text into numbered screen element #$num"
+                )
+            }
+        }
+
+        // 3. Tap by Number: "number 3 dabao", "tap number 5", "click 2", "3 number par tap karo", "नंबर 4 दबाओ"
+        val tapNumberPatterns = listOf(
+            Regex("^(?:tap|click|press|select|open|hit|दबाओ|टैप\\s+करो|क्लिक\\s+करो)\\s+(?:on\\s+)?(?:number\\s+|item\\s+|box\\s+|नंबर\\s+)?(\\d{1,2})$"),
+            Regex("^(?:number|item|नंबर)\\s+(\\d{1,2})\\s+(?:par\\s+|pe\\s+|पर\\s+|पे\\s+)?(?:tap|click|press|dabao|daba\\s+do|kholo|tap\\s+karo|click\\s+karo|दबाओ|दबा\\s+दो|टैप\\s+करो|क्लिक\\s+करो|खोलो)$"),
+            Regex("^(\\d{1,2})\\s+(?:number\\s+|नंबर\\s+)?(?:par\\s+|pe\\s+|पर\\s+|पे\\s+)?(?:tap|click|press|dabao|daba\\s+do|tap\\s+karo|click\\s+karo|दबाओ|दबा\\s+दो|टैप\\s+करो|क्लिक\\s+करो)$")
+        )
+        for (rx in tapNumberPatterns) {
+            rx.find(clean)?.let { m ->
+                val num = m.groupValues[1].toIntOrNull()
+                if (num != null && num > 0) {
+                    return SemanticIntentResult(
+                        intent = AssistantIntent.DEVICE_CONTROL,
+                        explicitAction = true,
+                        target = "tap_number",
+                        secondaryData = num.toString(),
+                        confidence = 0.98f,
+                        reason = "Explicit Tap-by-Number command for #$num"
+                    )
+                }
+            }
+        }
+
+        // 4. Direct On-Screen Type Text (strictly guarded against WhatsApp/SMS/Notes commands)
+        val isMessagingOrNote = listOf("whatsapp", "sms", "message", "sandesh", "note", "mail", "email", "व्हाट्सएप", "मैसेज", "नोट")
+            .any { clean.contains(it) }
+        if (!isMessagingOrNote) {
+            val rawTrim = raw.trim()
+            val directTypePatterns = listOf(
+                Regex("(?i)^(?:type|input\\s+text|type\\s+text|टाइप\\s+करो)\\s+(.+)$"),
+                Regex("(?i)^(?:screen\\s+par|स्क्रीन\\s+पर)\\s+(.+?)\\s+(?:type\\s+karo|likho|likh\\s+do|टाइप\\s+करो|लिखो)$"),
+                Regex("(?i)^(.+?)\\s+(?:type\\s+karo|type\\s+kar\\s+do|टाइप\\s+करो|टाइप\\s+कर\\s+दो)$")
+            )
+            for (rx in directTypePatterns) {
+                rx.find(rawTrim)?.let { m ->
+                    val payload = m.groupValues[1].trim()
+                    if (payload.isNotBlank() && payload.length <= 240) {
+                        return SemanticIntentResult(
+                            intent = AssistantIntent.DEVICE_CONTROL,
+                            explicitAction = true,
+                            target = "type_text",
+                            secondaryData = payload,
+                            confidence = 0.95f,
+                            reason = "Explicit on-screen text typing command"
+                        )
+                    }
+                }
+            }
+        }
+
+        // 5. Scroll & Swipe gestures
         val scrollDownPhrases = listOf(
             "scroll down", "neeche scroll", "niche scroll", "scroll neeche", "scroll niche",
             "नीचे स्क्रॉल", "स्क्रॉल डाउन"
@@ -1461,6 +1588,28 @@ object AssistantIntentRouter {
                 secondaryData = null,
                 confidence = 0.96f,
                 reason = "Accessibility scroll up gesture"
+            )
+        }
+        val swipeLeftPhrases = listOf("swipe left", "left swipe", "scroll left", "बाएं स्वाइप", "बाईं तरफ स्वाइप")
+        if (swipeLeftPhrases.any { clean.contains(it) }) {
+            return SemanticIntentResult(
+                intent = AssistantIntent.ACCESSIBILITY_GESTURE,
+                explicitAction = true,
+                target = "scroll_left",
+                secondaryData = null,
+                confidence = 0.96f,
+                reason = "Accessibility swipe left gesture"
+            )
+        }
+        val swipeRightPhrases = listOf("swipe right", "right swipe", "scroll right", "दाएं स्वाइप", "दाईं तरफ स्वाइप")
+        if (swipeRightPhrases.any { clean.contains(it) }) {
+            return SemanticIntentResult(
+                intent = AssistantIntent.ACCESSIBILITY_GESTURE,
+                explicitAction = true,
+                target = "scroll_right",
+                secondaryData = null,
+                confidence = 0.96f,
+                reason = "Accessibility swipe right gesture"
             )
         }
         if (clean in listOf(
@@ -2162,6 +2311,12 @@ object AssistantIntentRouter {
     }
 
     private fun matchDailyBriefing(clean: String): SemanticIntentResult? {
+        if (clean.startsWith("type ") || clean.startsWith("input text ") || clean.startsWith("type text ") ||
+            clean.startsWith("screen par ") || clean.endsWith(" type karo") || clean.endsWith(" likho") ||
+            clean.startsWith("टाइप ") || clean.endsWith(" टाइप करो") || clean.endsWith(" लिखो")
+        ) {
+            return null
+        }
         val phrases = listOf(
             "good morning", "good morning rafel", "rafel good morning",
             "daily briefing", "morning briefing", "aaj ka briefing", "briefing batao",
@@ -2658,6 +2813,44 @@ object AssistantIntentRouter {
         return null
     }
 
+    private fun matchContactLookup(clean: String, raw: String): SemanticIntentResult? {
+        val hasCallingVerb = listOf("call", "dial", "ring", "phone lagao", "कॉल", "डायल", "फोन लगाओ").any {
+            clean.contains(it)
+        }
+        val hasMsgVerb = listOf("whatsapp", "sms", "message", "msg", "bhejo", "भेजो", "मैसेज").any {
+            clean.contains(it)
+        }
+        if (hasCallingVerb || hasMsgVerb) return null
+
+        val patterns = listOf(
+            Regex("^(.+?)\\s+(?:ka|ki|ke|का|की|के)\\s+(?:phone\\s+number|mobile\\s+number|contact\\s+number|contact|number|फ़ोन\\s+नंबर|फोन\\s+नंबर|मोबाइल\\s+नंबर|नंबर|कॉन्टैक्ट)\\s*(?:batao|bata|nikalo|dikhao|do|kya hai|check karo|search karo|बताओ|बता|निकालो|दिखाओ|क्या है)?$"),
+            Regex("^(?:search|find|lookup|look up|check|get|show|batao|nikalo|dikhao)\\s+(?:contact|phone number|number|details of|contact of|for)?\\s*(.+)$"),
+            Regex("^(?:कॉन्टैक्ट\\s+ढूंढो|कॉन्टैक्ट\\s+खोजो|कॉन्टैक्ट\\s+बताओ|नंबर\\s+बताओ|नंबर\\s+खोजो)\\s+(.+)$")
+        )
+
+        for (pattern in patterns) {
+            val match = pattern.find(clean) ?: continue
+            val candidate = match.groupValues[1]
+                .replace(Regex("(?i)\\b(?:contact|number|phone|mobile|details|detail|of|for|ka|ki|ke|mera|meri|my|please|नंबर|कॉन्टैक्ट)\\b"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            if (candidate.isNotBlank() &&
+                candidate !in listOf("mere", "mera", "meri", "my", "this", "that", "kya", "क्या") &&
+                !isInformationalHowOrWhatQuestion(raw)
+            ) {
+                return SemanticIntentResult(
+                    intent = AssistantIntent.SEARCH_CONTACTS,
+                    explicitAction = true,
+                    target = candidate,
+                    secondaryData = null,
+                    confidence = 0.96f,
+                    reason = "Explicit contact details lookup for '$candidate'"
+                )
+            }
+        }
+        return null
+    }
+
     private fun matchInAppBrowser(clean: String, raw: String): SemanticIntentResult? {
         val urlRegex = Regex("https?://[^\\s]+", RegexOption.IGNORE_CASE)
         val explicitUrl = urlRegex.find(raw)?.value
@@ -2669,6 +2862,18 @@ object AssistantIntentRouter {
                 secondaryData = null,
                 confidence = 0.97f,
                 reason = "Explicit URL open in In-App Mini Browser"
+            )
+        }
+        val domainRegex = Regex("\\b([a-z0-9-]+\\.(?:com|in|org|net|edu|gov|io|co\\.in|ai)(?:/[^\\s]*)?)\\b", RegexOption.IGNORE_CASE)
+        val bareDomain = domainRegex.find(raw)?.groupValues?.getOrNull(1)
+        if (bareDomain != null && (clean.contains("open") || clean.contains("kholo") || clean.contains("browser") || clean.contains("website") || clean.contains("खोलो"))) {
+            return SemanticIntentResult(
+                intent = AssistantIntent.OPEN_IN_BROWSER,
+                explicitAction = true,
+                target = "https://$bareDomain",
+                secondaryData = null,
+                confidence = 0.96f,
+                reason = "Explicit website domain open in In-App Mini Browser"
             )
         }
         if (clean.contains("mini browser") || clean.contains("in app browser") ||

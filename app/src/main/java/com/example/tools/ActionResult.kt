@@ -123,10 +123,12 @@ data class ActionResult(
 
                 trimmed.startsWith("ERROR:") ||
                     trimmed.startsWith("FAILED:") ||
+                    trimmed.startsWith("RESTRICTED:") ||
                     trimmed.startsWith("DENIED:") ||
                     trimmed.startsWith("NOT_INSTALLED:") ||
                     trimmed.startsWith("NOT_FOUND:") ||
                     trimmed.startsWith("Error:") ||
+                    lower.startsWith("error executing ") ||
                     trimmed.startsWith("Unable to ") ||
                     trimmed.startsWith("Failed to ") ||
                     trimmed.startsWith("Torch unavailable") ||
@@ -145,6 +147,10 @@ data class ActionResult(
                 trimmed.contains("RECORD_AUDIO") -> android.Manifest.permission.RECORD_AUDIO
                 trimmed.contains("POST_NOTIFICATIONS") -> android.Manifest.permission.POST_NOTIFICATIONS
                 trimmed.contains("READ_CALL_LOG") -> android.Manifest.permission.READ_CALL_LOG
+                trimmed.contains("READ_PHONE_STATE") -> android.Manifest.permission.READ_PHONE_STATE
+                trimmed.contains("ACCESS_FINE_LOCATION") || trimmed.contains("Location permission") ->
+                    android.Manifest.permission.ACCESS_FINE_LOCATION
+                trimmed.contains("BLUETOOTH_CONNECT") -> android.Manifest.permission.BLUETOOTH_CONNECT
                 trimmed.contains("WRITE_SETTINGS") || trimmed.contains("Modify System Settings") ->
                     android.Manifest.permission.WRITE_SETTINGS
                 else -> null

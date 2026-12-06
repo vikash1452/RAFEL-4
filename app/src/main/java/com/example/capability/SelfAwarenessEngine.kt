@@ -253,6 +253,7 @@ class SelfAwarenessEngine private constructor(context: Context) {
                     "${it.name} (${it.statusReason})"
                 }.ifBlank { "None" }
             )
+            append("\n").append(com.example.tools.ToolExecutionTracker.buildOperationalHealthSummary())
         }.trim()
     }
 

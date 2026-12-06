@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -37,16 +38,28 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.*
 import androidx.savedstate.*
 import com.example.MainActivity
 import com.example.RafelForegroundService
+import com.example.accessibility.RafelAccessibilityService
+import com.example.accessibility.ScreenElementNode
+import com.example.phone.PendingAction
+import com.example.phone.PhoneControlManager
+import com.example.tools.ToolTrustPreferences
+import com.example.tools.TrustableToolAction
 import com.example.util.PermissionHelper
+import com.example.voice.RafelLiveDiagnostics
 import com.example.voice.RafelLogger
 import com.example.voice.RafelVoiceState
+import kotlinx.coroutines.launch
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -141,11 +154,14 @@ class FloatingOverlayManager(private val context: Context) :
                     val isMicMuted by RafelForegroundService.isMicMutedFlow.collectAsState()
                     val amplitude by RafelForegroundService.visualizerAmplitudeFlow.collectAsState()
 
-                    FuturisticScreenEdgeFrame(
-                        voiceState = voiceState,
-                        isMicMuted = isMicMuted,
-                        amplitude = amplitude
-                    )
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        FuturisticScreenEdgeFrame(
+                            voiceState = voiceState,
+                            isMicMuted = isMicMuted,
+                            amplitude = amplitude
+                        )
+                        TapByNumberBadgesOverlay()
+                    }
                 }
             }
             edgeFrameView = edgeView
@@ -328,8 +344,8 @@ class FloatingOverlayManager(private val context: Context) :
         val screen = getScreenDimensions()
         val (targetWidthDp, targetHeightDp) = when (mode) {
             FloatingOverlayMode.COMPACT_CORE -> 76 to 76
-            FloatingOverlayMode.EXPANDED_VOICE_INTERFACE -> 284 to 230
-            FloatingOverlayMode.LONG_PRESS_MENU -> 250 to 240
+            FloatingOverlayMode.EXPANDED_VOICE_INTERFACE -> 304 to 380
+            FloatingOverlayMode.LONG_PRESS_MENU -> 250 to 320
         }
         val maxX = (screen.x - dpToPx(targetWidthDp) - dpToPx(8)).coerceAtLeast(dpToPx(8))
         val maxY = (screen.y - dpToPx(targetHeightDp) - dpToPx(48)).coerceAtLeast(dpToPx(36))
@@ -375,6 +391,8 @@ fun FloatingOverlayContent(
     val voiceState by RafelForegroundService.voiceStateFlow.collectAsState()
     val isMicMuted by RafelForegroundService.isMicMutedFlow.collectAsState()
     val amplitude by RafelForegroundService.visualizerAmplitudeFlow.collectAsState()
+    val isNumberOverlayVisible by RafelAccessibilityService.isNumberOverlayVisibleFlow.collectAsState()
+    val indexedElements by RafelAccessibilityService.indexedScreenElementsFlow.collectAsState()
 
     AnimatedVisibility(
         visible = mode == FloatingOverlayMode.COMPACT_CORE,
@@ -397,7 +415,10 @@ fun FloatingOverlayContent(
             voiceState = voiceState,
             isMicMuted = isMicMuted,
             amplitude = amplitude,
+            isNumberOverlayVisible = isNumberOverlayVisible,
+            indexedElementCount = indexedElements.size,
             onToggleMic = { RafelForegroundService.toggleMicMute() },
+            onQuickCommand = { cmd -> RafelForegroundService.executeQuickHandsFreeCommand(cmd) },
             onMinimize = { onModeChange(FloatingOverlayMode.COMPACT_CORE) },
             onOpenApp = onOpenApp,
             onClose = onCloseOverlay
@@ -411,8 +432,19 @@ fun FloatingOverlayContent(
     ) {
         FloatingQuickActionMenu(
             isMicMuted = isMicMuted,
+            isNumberOverlayVisible = isNumberOverlayVisible,
             onToggleMic = {
                 RafelForegroundService.toggleMicMute()
+                onModeChange(FloatingOverlayMode.COMPACT_CORE)
+            },
+            onToggleNumbers = {
+                RafelForegroundService.executeQuickHandsFreeCommand(
+                    if (isNumberOverlayVisible) "numbers hatao" else "numbers dikhao"
+                )
+                onModeChange(FloatingOverlayMode.COMPACT_CORE)
+            },
+            onReadScreen = {
+                RafelForegroundService.executeQuickHandsFreeCommand("read screen text")
                 onModeChange(FloatingOverlayMode.COMPACT_CORE)
             },
             onOpenApp = onOpenApp,
@@ -626,17 +658,25 @@ fun ExpandedFloatingVoiceCard(
     voiceState: RafelVoiceState,
     isMicMuted: Boolean,
     amplitude: Float,
+    isNumberOverlayVisible: Boolean = false,
+    indexedElementCount: Int = 0,
     onToggleMic: () -> Unit,
+    onQuickCommand: (String) -> Unit = {},
     onMinimize: () -> Unit,
     onOpenApp: () -> Unit,
     onClose: () -> Unit
 ) {
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+    val pendingAction by PhoneControlManager.pendingActionFlow.collectAsState()
+    val lastToolStatus by RafelLiveDiagnostics.lastToolStatus.collectAsState()
+
     val cyanColor = Color(0xFF00E5FF)
     val purpleColor = Color(0xFF7C4DFF)
 
     Card(
         modifier = Modifier
-            .width(280.dp)
+            .width(296.dp)
             .clip(RoundedCornerShape(20.dp))
             .border(1.5.dp, Brush.horizontalGradient(listOf(cyanColor, purpleColor)), RoundedCornerShape(20.dp)),
         colors = CardDefaults.cardColors(containerColor = Color(0xFF0A0714).copy(alpha = 0.95f)),
@@ -719,13 +759,13 @@ fun ExpandedFloatingVoiceCard(
                 }
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
             // Live Voice Spectrum Visualizer (5 reactive bars)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(36.dp)
+                    .height(34.dp)
                     .background(Color.White.copy(alpha = 0.04f), RoundedCornerShape(12.dp))
                     .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(12.dp))
                     .padding(horizontal = 24.dp),
@@ -741,7 +781,7 @@ fun ExpandedFloatingVoiceCard(
                     } else if (voiceState == RafelVoiceState.WAITING_FOR_AI) {
                         14.dp
                     } else {
-                        (6 + (clampedAmp * 24 * mult)).coerceIn(4f, 30f).dp
+                        (6 + (clampedAmp * 22 * mult)).coerceIn(4f, 28f).dp
                     }
 
                     Box(
@@ -758,7 +798,183 @@ fun ExpandedFloatingVoiceCard(
                 }
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
+            // Live Tool Status Pill
+            if (lastToolStatus.isNotBlank() && lastToolStatus != "NONE") {
+                val isWarning = lastToolStatus.startsWith("DENIED", ignoreCase = true) ||
+                    lastToolStatus.startsWith("ERROR", ignoreCase = true) ||
+                    lastToolStatus.startsWith("FAIL", ignoreCase = true) ||
+                    lastToolStatus.startsWith("BAL_RESTRICTED", ignoreCase = true)
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(
+                            if (isWarning) Color(0xFF3A1216) else Color(0xFF102432)
+                        )
+                        .border(
+                            1.dp,
+                            if (isWarning) Color(0xFFFF5252).copy(alpha = 0.45f) else cyanColor.copy(alpha = 0.3f),
+                            RoundedCornerShape(8.dp)
+                        )
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = if (isWarning) Icons.Default.Warning else Icons.Default.Bolt,
+                        contentDescription = null,
+                        tint = if (isWarning) Color(0xFFFF8A80) else cyanColor,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = lastToolStatus,
+                        color = Color.White.copy(alpha = 0.9f),
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            // Inline Pending Action Confirmation Banner (Hands-Free Overlay Approval)
+            pendingAction?.let { action ->
+                val trustAction = when (action.type) {
+                    PendingAction.ActionType.CALL -> TrustableToolAction.PHONE_CALL
+                    PendingAction.ActionType.SMS -> TrustableToolAction.SEND_SMS
+                    PendingAction.ActionType.WHATSAPP -> TrustableToolAction.WHATSAPP_MESSAGE
+                    else -> null
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFF1A1430))
+                        .border(1.dp, Color(0xFFFFD54F).copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                        .padding(10.dp)
+                ) {
+                    Text(
+                        text = action.title,
+                        color = Color(0xFFFFD54F),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = action.description,
+                        color = Color.White.copy(alpha = 0.85f),
+                        fontSize = 10.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { PhoneControlManager.clearPendingAction() },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("overlay_pending_cancel_button"),
+                            shape = RoundedCornerShape(8.dp),
+                            contentPadding = PaddingValues(vertical = 4.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.25f))
+                        ) {
+                            Text("Cancel", fontSize = 10.sp, color = Color.White)
+                        }
+                        Button(
+                            onClick = {
+                                coroutineScope.launch {
+                                    val result = PhoneControlManager.confirmPendingAction()
+                                    RafelLiveDiagnostics.lastToolStatus.value = result.take(80)
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("overlay_pending_confirm_button"),
+                            shape = RoundedCornerShape(8.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00838F)),
+                            contentPadding = PaddingValues(vertical = 4.dp)
+                        ) {
+                            Text("Confirm", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                        }
+                    }
+                    if (trustAction != null) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        TextButton(
+                            onClick = {
+                                ToolTrustPreferences.setAutoAllowed(context, trustAction, true)
+                                coroutineScope.launch {
+                                    val result = PhoneControlManager.confirmPendingAction()
+                                    RafelLiveDiagnostics.lastToolStatus.value = result.take(80)
+                                }
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(28.dp)
+                                .testTag("overlay_pending_always_allow_button"),
+                            contentPadding = PaddingValues(vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = "Always Allow ${trustAction.shortLabel} & Confirm",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = cyanColor
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Hands-Free Screen Control Quick Strip
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                OverlayQuickChip(
+                    label = if (isNumberOverlayVisible) {
+                        if (indexedElementCount > 0) "#$indexedElementCount ON" else "# ON"
+                    } else {
+                        "# Numbers"
+                    },
+                    isActive = isNumberOverlayVisible,
+                    modifier = Modifier
+                        .weight(1.35f)
+                        .testTag("overlay_toggle_numbers_button"),
+                    onClick = {
+                        onQuickCommand(if (isNumberOverlayVisible) "numbers hatao" else "numbers dikhao")
+                    }
+                )
+                OverlayQuickChip(
+                    label = "Back",
+                    modifier = Modifier
+                        .weight(0.9f)
+                        .testTag("overlay_back_button"),
+                    onClick = { onQuickCommand("go back") }
+                )
+                OverlayQuickChip(
+                    label = "Home",
+                    modifier = Modifier
+                        .weight(0.9f)
+                        .testTag("overlay_home_button"),
+                    onClick = { onQuickCommand("go home") }
+                )
+                OverlayQuickChip(
+                    label = "Scroll",
+                    modifier = Modifier
+                        .weight(0.95f)
+                        .testTag("overlay_scroll_down_button"),
+                    onClick = { onQuickCommand("scroll down") }
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
 
             // Action Buttons Row: Mic Toggle & Open Rafel App
             Row(
@@ -818,13 +1034,48 @@ fun ExpandedFloatingVoiceCard(
     }
 }
 
+@Composable
+private fun OverlayQuickChip(
+    label: String,
+    isActive: Boolean = false,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val cyanColor = Color(0xFF00E5FF)
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(9.dp))
+            .background(if (isActive) cyanColor.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.06f))
+            .border(
+                1.dp,
+                if (isActive) cyanColor else Color.White.copy(alpha = 0.14f),
+                RoundedCornerShape(9.dp)
+            )
+            .clickable(onClick = onClick)
+            .padding(vertical = 7.dp, horizontal = 4.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            color = if (isActive) cyanColor else Color.White.copy(alpha = 0.9f),
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
 /**
  * Long Press Quick Action Menu (Requirement 5)
  */
 @Composable
 fun FloatingQuickActionMenu(
     isMicMuted: Boolean,
+    isNumberOverlayVisible: Boolean = false,
     onToggleMic: () -> Unit,
+    onToggleNumbers: () -> Unit = {},
+    onReadScreen: () -> Unit = {},
     onOpenApp: () -> Unit,
     onMinimize: () -> Unit,
     onClose: () -> Unit
@@ -834,7 +1085,7 @@ fun FloatingQuickActionMenu(
 
     Card(
         modifier = Modifier
-            .width(220.dp)
+            .width(230.dp)
             .clip(RoundedCornerShape(16.dp))
             .border(1.dp, Brush.horizontalGradient(listOf(cyanColor, purpleColor)), RoundedCornerShape(16.dp)),
         colors = CardDefaults.cardColors(containerColor = Color(0xFF0C0918).copy(alpha = 0.96f)),
@@ -846,7 +1097,7 @@ fun FloatingQuickActionMenu(
                 .padding(vertical = 8.dp)
         ) {
             Text(
-                text = "RAFEL CONTROLS",
+                text = "RAFEL HANDS-FREE",
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
                 color = cyanColor,
@@ -855,6 +1106,19 @@ fun FloatingQuickActionMenu(
             )
 
             HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+
+            QuickMenuItem(
+                icon = Icons.Default.Tag,
+                title = if (isNumberOverlayVisible) "Hide Screen Numbers" else "Show Screen Numbers",
+                onClick = onToggleNumbers,
+                tint = if (isNumberOverlayVisible) cyanColor else Color.White
+            )
+
+            QuickMenuItem(
+                icon = Icons.Default.Visibility,
+                title = "Read Screen Text",
+                onClick = onReadScreen
+            )
 
             QuickMenuItem(
                 icon = if (isMicMuted) Icons.Default.Mic else Icons.Default.MicOff,
@@ -951,6 +1215,68 @@ fun FuturisticScreenEdgeFrame(
         amplitude = if (isMicMuted) 0f else amplitude,
         isInteractivePreview = false
     )
+}
+
+/**
+ * Full-screen pass-through "Tap by Number" numbered badge overlay.
+ * Renders crisp numbered pills (#1, #2, ...) at the screen coordinates of every indexed
+ * clickable/editable element so the user can say "Number 3 dabao" or "Number 2 par hello likho"
+ * in any app — even when Edge Lighting is disabled.
+ */
+@Composable
+fun TapByNumberBadgesOverlay() {
+    val isVisible by RafelAccessibilityService.isNumberOverlayVisibleFlow.collectAsState()
+    val elements by RafelAccessibilityService.indexedScreenElementsFlow.collectAsState()
+
+    if (!isVisible || elements.isEmpty()) return
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val maxXPx = (constraints.maxWidth - 72).coerceAtLeast(0)
+        val maxYPx = (constraints.maxHeight - 48).coerceAtLeast(0)
+
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 38.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color(0xE6080B16))
+                .border(1.dp, Color(0xFF00E5FF).copy(alpha = 0.7f), RoundedCornerShape(14.dp))
+                .padding(horizontal = 12.dp, vertical = 4.dp)
+        ) {
+            Text(
+                text = "TAP BY NUMBER (${elements.size}) · Say \"Number X dabao\" or \"Numbers hatao\"",
+                color = Color(0xFFE0F7FA),
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        elements.forEach { node: ScreenElementNode ->
+            val xPx = node.bounds.left.coerceIn(4, maxXPx)
+            val yPx = node.bounds.top.coerceIn(4, maxYPx)
+            val accentColor = if (node.isEditable) Color(0xFFFFD54F) else Color(0xFF00E5FF)
+
+            Box(
+                modifier = Modifier
+                    .offset { IntOffset(xPx, yPx) }
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(Color(0xEB090C18))
+                    .border(1.25.dp, accentColor, RoundedCornerShape(7.dp))
+                    .padding(horizontal = 5.dp, vertical = 2.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = if (node.isEditable) "✎${node.index}" else "${node.index}",
+                    color = accentColor,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    lineHeight = 11.sp
+                )
+            }
+        }
+    }
 }
 
 

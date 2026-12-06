@@ -131,6 +131,88 @@ fun RafelScreen() {
         com.example.security.SecurityManager.isAppLockEnabled(context)
     }
 
+    val permissionCoordinator = remember { com.example.tools.ToolPermissionCoordinator.getInstance(context) }
+    val permissionPrompt by permissionCoordinator.permissionPromptFlow.collectAsState()
+    val coordinatorScope = rememberCoroutineScope()
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+
+    fun resolveActiveToolEngine(): com.example.tools.ToolExecutionEngine {
+        return RafelForegroundService.activeToolEngine ?: com.example.tools.ToolExecutionEngine(context)
+    }
+
+    val toolRuntimePermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { resultMap ->
+        coordinatorScope.launch {
+            val outcome = permissionCoordinator.onRuntimePermissionsResult(resultMap, resolveActiveToolEngine())
+            if (outcome != null) {
+                com.example.conversation.RafelConversationManager.getInstance(context)
+                    .handleResumedToolOutcome(outcome)
+            }
+        }
+    }
+
+    val toolSettingsPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        coordinatorScope.launch {
+            val outcome = permissionCoordinator.onHostResumed(resolveActiveToolEngine())
+            if (outcome != null) {
+                com.example.conversation.RafelConversationManager.getInstance(context)
+                    .handleResumedToolOutcome(outcome)
+            }
+        }
+    }
+
+    LaunchedEffect(permissionPrompt) {
+        val req = permissionPrompt?.request ?: return@LaunchedEffect
+        val spec = req.spec
+        when (spec.kind) {
+            com.example.tools.PermissionRequirementKind.RUNTIME -> {
+                if (spec.runtimePermissions.isNotEmpty()) {
+                    permissionCoordinator.markPromptConsumedByLauncher(settingsLaunched = false)
+                    toolRuntimePermissionLauncher.launch(spec.runtimePermissions.toTypedArray())
+                }
+            }
+            com.example.tools.PermissionRequirementKind.SPECIAL_SETTINGS -> {
+                val intent = permissionCoordinator.buildSettingsIntent(spec)
+                if (intent != null) {
+                    permissionCoordinator.markPromptConsumedByLauncher(settingsLaunched = true)
+                    runCatching {
+                        toolSettingsPermissionLauncher.launch(intent)
+                    }.onFailure {
+                        android.widget.Toast.makeText(
+                            context,
+                            "Settings screen kholne mein samasya aayi: ${spec.displayNameHindi}",
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                } else {
+                    permissionCoordinator.markPromptConsumedByLauncher(settingsLaunched = false)
+                }
+            }
+            com.example.tools.PermissionRequirementKind.MANUAL_IN_APP -> {
+                permissionCoordinator.markPromptConsumedByLauncher(settingsLaunched = false)
+            }
+        }
+    }
+
+    androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                coordinatorScope.launch {
+                    val outcome = permissionCoordinator.onHostResumed(resolveActiveToolEngine())
+                    if (outcome != null) {
+                        com.example.conversation.RafelConversationManager.getInstance(context)
+                            .handleResumedToolOutcome(outcome)
+                    }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     LaunchedEffect(Unit) {
         com.example.security.SecurityManager.refreshTouchGuardState(context)
     }
@@ -1240,11 +1322,50 @@ fun HomeScreen(
                                                     .addRafelTextMessage(parsed.toUserFacingMessage())
                                             }
                                         },
-                                        modifier = Modifier.weight(1f),
+                                        modifier = Modifier.weight(1f).testTag("pending_action_confirm_button"),
                                         colors = ButtonDefaults.buttonColors(containerColor = ColorOrangeVibrant, contentColor = Color.White),
                                         shape = RoundedCornerShape(8.dp)
                                     ) {
                                         Text("Confirm", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                                val trustTarget = when (action.type) {
+                                    com.example.phone.PendingAction.ActionType.CALL -> com.example.tools.TrustableToolAction.PHONE_CALL
+                                    com.example.phone.PendingAction.ActionType.SMS -> com.example.tools.TrustableToolAction.SEND_SMS
+                                    com.example.phone.PendingAction.ActionType.WHATSAPP -> com.example.tools.TrustableToolAction.WHATSAPP_MESSAGE
+                                    else -> null
+                                }
+                                if (trustTarget != null) {
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    TextButton(
+                                        onClick = {
+                                            coroutineScope.launch {
+                                                com.example.tools.ToolTrustPreferences.setAutoAllowed(context, trustTarget, true)
+                                                val result = PhoneControlManager.confirmPendingAction()
+                                                val parsed = com.example.tools.ActionResult.fromRawOutput("confirmPendingAction", result)
+                                                com.example.conversation.RafelConversationManager
+                                                    .getInstance(context)
+                                                    .addRafelTextMessage(parsed.toUserFacingMessage())
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("pending_action_always_allow_button"),
+                                        contentPadding = PaddingValues(vertical = 4.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.VerifiedUser,
+                                            contentDescription = null,
+                                            tint = CoreAmberGold,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "Always Allow ${trustTarget.shortLabel} & Confirm",
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = CoreAmberGold
+                                        )
                                     }
                                 }
                             }

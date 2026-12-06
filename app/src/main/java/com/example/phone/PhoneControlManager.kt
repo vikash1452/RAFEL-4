@@ -445,6 +445,32 @@ class PhoneControlManager(private val context: Context) {
     }
 
     /**
+     * Read-only contact lookup via Android ContactsContract. Never invents phone numbers.
+     */
+    suspend fun searchContactDetails(query: String): String = withContext(Dispatchers.IO) {
+        val resolvedName = resolveFollowUpContact(query)
+        if (resolvedName.isBlank() || isFollowUpPronoun(resolvedName)) {
+            return@withContext "NOT_FOUND: Kaunse contact ka number ya detail search karna hai?"
+        }
+        val hasContactsPermission = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_CONTACTS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasContactsPermission) {
+            return@withContext "PERMISSION_DENIED: READ_CONTACTS permission is required to search contacts. Please grant Contacts permission in Settings."
+        }
+        val matches = findContacts(resolvedName)
+        if (matches.isEmpty()) {
+            return@withContext "NOT_FOUND: No saved contact found matching '$resolvedName'."
+        }
+        updateLastActiveContact(matches.first().first)
+        val formatted = matches.take(5).mapIndexed { idx, pair ->
+            "${idx + 1}. ${pair.first}: ${pair.second}"
+        }.joinToString("\n")
+        "CONTACT_MATCHES (${matches.size}):\n$formatted"
+    }
+
+    /**
      * Contact Search and Calling implementation:
      * - Checks READ_CONTACTS permission
      * - Searches Contacts Provider for matching names/numbers
@@ -514,8 +540,13 @@ class PhoneControlManager(private val context: Context) {
         ) == PackageManager.PERMISSION_GRANTED
         android.util.Log.i("RAFEL_CALL_TRACE", "Stage 4: CALL_PHONE permission granted = $hasCallPermission, useDialer=$useDialer, confirmed=$confirmed")
 
-        // Always confirm before placing a phone call unless caller explicitly requested dialer-only or already confirmed
-        if (!useDialer && !confirmed) {
+        // Always confirm before placing a phone call unless caller explicitly requested dialer-only,
+        // already confirmed, or the user explicitly enabled Always Allow for Phone Calls.
+        val effectiveConfirmed = confirmed || com.example.tools.ToolTrustPreferences.isAutoAllowed(
+            context,
+            com.example.tools.TrustableToolAction.PHONE_CALL
+        )
+        if (!useDialer && !effectiveConfirmed) {
             pendingAction = PendingAction(
                 id = "call_${System.currentTimeMillis()}",
                 type = PendingAction.ActionType.CALL,
@@ -663,7 +694,11 @@ class PhoneControlManager(private val context: Context) {
             Manifest.permission.SEND_SMS
         ) == PackageManager.PERMISSION_GRANTED
 
-        if (hasSmsPermission && !confirmed) {
+        val effectiveSmsConfirmed = confirmed || com.example.tools.ToolTrustPreferences.isAutoAllowed(
+            context,
+            com.example.tools.TrustableToolAction.SEND_SMS
+        )
+        if (hasSmsPermission && !effectiveSmsConfirmed) {
             pendingAction = PendingAction(
                 id = "sms_${System.currentTimeMillis()}",
                 type = PendingAction.ActionType.SMS,
@@ -700,7 +735,7 @@ class PhoneControlManager(private val context: Context) {
             }
         } else {
             openSmsComposer(cleanNumber, message)
-            return "SUCCESS: Opened message composer for $targetName with draft message: \"$message\". Tap send in your messaging app."
+            return "READY_TO_SEND: Direct SEND_SMS permission nahi hai, isliye $targetName ke liye SMS draft composer khol diya hai: \"$message\". Bhejne ke liye Send dabaiye."
         }
     }
 
@@ -761,9 +796,13 @@ class PhoneControlManager(private val context: Context) {
             Manifest.permission.READ_CONTACTS
         ) == PackageManager.PERMISSION_GRANTED
 
+        val effectiveWaConfirmed = confirmed || com.example.tools.ToolTrustPreferences.isAutoAllowed(
+            context,
+            com.example.tools.TrustableToolAction.WHATSAPP_MESSAGE
+        )
         if (!isRawNumber && !hasContactsPermission) {
             if (isAccessibilityActive) {
-                if (message.isNotBlank() && !confirmed) {
+                if (message.isNotBlank() && !effectiveWaConfirmed) {
                     pendingAction = PendingAction(
                         id = "wa_${System.currentTimeMillis()}",
                         type = PendingAction.ActionType.WHATSAPP,
@@ -798,7 +837,7 @@ class PhoneControlManager(private val context: Context) {
 
         if (matches.isEmpty()) {
             if (isAccessibilityActive) {
-                if (message.isNotBlank() && !confirmed) {
+                if (message.isNotBlank() && !effectiveWaConfirmed) {
                     pendingAction = PendingAction(
                         id = "wa_${System.currentTimeMillis()}",
                         type = PendingAction.ActionType.WHATSAPP,
@@ -844,7 +883,7 @@ class PhoneControlManager(private val context: Context) {
         }
 
         val maskedPhone = if (normalizedPhone.length > 4) "***${normalizedPhone.takeLast(4)}" else "***"
-        if (message.isNotBlank() && !confirmed) {
+        if (message.isNotBlank() && !effectiveWaConfirmed) {
             pendingAction = PendingAction(
                 id = "wa_${System.currentTimeMillis()}",
                 type = PendingAction.ActionType.WHATSAPP,
@@ -1191,45 +1230,83 @@ class PhoneControlManager(private val context: Context) {
     }
 
     fun openCamera(): String {
-        return try {
-            val intent = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).apply {
+        val cameraIntents = listOf(
+            Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+            Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            if (startActivitySafe(context, intent)) "Camera opened."
-            else "Unable to open camera."
-        } catch (e: Exception) {
-            "Unable to open camera: ${e.message}"
+        )
+        for (intent in cameraIntents) {
+            try {
+                if (intent.resolveActivity(context.packageManager) != null && startActivitySafe(context, intent)) {
+                    return "SUCCESS: Camera opened."
+                }
+            } catch (_: Exception) {
+            }
         }
+        val knownCameraPackages = listOf(
+            "com.google.android.GoogleCamera",
+            "com.sec.android.app.camera",
+            "com.android.camera",
+            "com.android.camera2",
+            "com.miui.camera",
+            "com.oneplus.camera",
+            "com.oplus.camera",
+            "org.lineageos.snap"
+        )
+        for (pkg in knownCameraPackages) {
+            try {
+                val launch = context.packageManager.getLaunchIntentForPackage(pkg)
+                if (launch != null && startActivitySafe(context, launch)) {
+                    return "SUCCESS: Camera opened."
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return "ERROR: Unable to open camera."
     }
 
     fun openGallery(): String {
-        return try {
-            val intent = Intent(Intent.ACTION_VIEW).apply {
+        val candidateIntents = listOf(
+            Intent(Intent.ACTION_VIEW).apply {
+                type = "image/*"
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+            Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_GALLERY).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+            Intent(Intent.ACTION_MAIN).apply {
+                addCategory(Intent.CATEGORY_APP_GALLERY)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+            Intent(Intent.ACTION_VIEW, MediaStore.Images.Media.EXTERNAL_CONTENT_URI).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+            Intent(Intent.ACTION_GET_CONTENT).apply {
                 type = "image/*"
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            if (startActivitySafe(context, intent)) {
-                "Opened photo gallery."
-            } else {
-                val fallbackIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
-                    type = "image/*"
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                if (startActivitySafe(context, fallbackIntent)) "Opened photo picker."
-                else "Unable to open gallery."
-            }
-        } catch (e: Exception) {
+        )
+        for (intent in candidateIntents) {
             try {
-                val fallbackIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
-                    type = "image/*"
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (intent.resolveActivity(context.packageManager) != null && startActivitySafe(context, intent)) {
+                    return "SUCCESS: Opened photo gallery."
                 }
-                if (startActivitySafe(context, fallbackIntent)) "Opened photo picker."
-                else "Unable to open gallery."
-            } catch (e2: Exception) {
-                "Unable to open gallery: ${e2.message}"
+            } catch (_: Exception) {
             }
         }
+        // Retry direct startActivitySafe without strict resolveActivity filter for broad device compatibility
+        for (intent in candidateIntents) {
+            try {
+                if (startActivitySafe(context, intent)) {
+                    return "SUCCESS: Opened photo gallery."
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return "ERROR: Unable to open gallery."
     }
 
     fun openSystemSettings(settingType: String): String {
@@ -1253,12 +1330,12 @@ class PhoneControlManager(private val context: Context) {
                 }
             }
             if (startActivitySafe(context, intent)) {
-                "Opened ${settingType.replaceFirstChar { it.uppercase() }} settings."
+                "SUCCESS: Opened ${settingType.replaceFirstChar { it.uppercase() }} settings."
             } else {
-                "Unable to open settings."
+                "ERROR: Unable to open settings."
             }
         } catch (e: Exception) {
-            "Unable to open settings: ${e.message}"
+            "ERROR: Unable to open settings: ${e.message}"
         }
     }
 
@@ -1273,7 +1350,7 @@ class PhoneControlManager(private val context: Context) {
         ) == PackageManager.PERMISSION_GRANTED
 
         if (!hasFine && !hasCoarse) {
-            return@withContext "Location permission is not granted. Please allow Location in Rafel Settings."
+            return@withContext "NEEDS_PERMISSION: ACCESS_FINE_LOCATION (Location) permission is not granted. Please allow Location in Settings."
         }
 
         try {
@@ -1326,19 +1403,19 @@ class PhoneControlManager(private val context: Context) {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             if (startActivitySafe(context, intent)) {
-                "Opened Google Maps navigating to '$destination'."
+                "SUCCESS: Opened Google Maps navigating to '$destination'."
             } else {
                 val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/maps/search/?api=1&query=" + Uri.encode(destination))).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 if (startActivitySafe(context, browserIntent)) {
-                    "Opened Maps in browser for '$destination'."
+                    "PARTIAL_SUCCESS: Maps app unavailable; opened Maps in browser for '$destination'."
                 } else {
-                    "Unable to open navigation."
+                    "ERROR: Unable to open navigation."
                 }
             }
         } catch (e: Exception) {
-            "Unable to open navigation: ${e.message}"
+            "ERROR: Unable to open navigation: ${e.message}"
         }
     }
 
@@ -1352,12 +1429,12 @@ class PhoneControlManager(private val context: Context) {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             if (startActivitySafe(context, intent)) {
-                "Opened calendar to create event: '$title'."
+                "PARTIAL_SUCCESS: Calendar event screen '$title' ke liye khol di hai. Save karne ke liye Calendar app mein Save dabaiye."
             } else {
-                "Unable to add calendar event."
+                "ERROR: Unable to add calendar event."
             }
         } catch (e: Exception) {
-            "Unable to add calendar event: ${e.message}"
+            "ERROR: Unable to add calendar event: ${e.message}"
         }
     }
 
@@ -1460,8 +1537,9 @@ class PhoneControlManager(private val context: Context) {
             }
         }
 
+        val handlerThread = android.os.HandlerThread("rafel_torch_cb").apply { start() }
         return try {
-            val handler = android.os.Handler(android.os.Looper.getMainLooper())
+            val handler = android.os.Handler(handlerThread.looper)
             cameraManager.registerTorchCallback(callback, handler)
             stateLatch.await(80, java.util.concurrent.TimeUnit.MILLISECONDS)
 
@@ -1488,60 +1566,99 @@ class PhoneControlManager(private val context: Context) {
             cameraManager.registerTorchCallback(verifyCallback, handler)
             try {
                 cameraManager.setTorchMode(flashCameraId, desiredState)
-                changeLatch.await(150, java.util.concurrent.TimeUnit.MILLISECONDS)
+                changeLatch.await(350, java.util.concurrent.TimeUnit.MILLISECONDS)
             } finally {
                 runCatching { cameraManager.unregisterTorchCallback(verifyCallback) }
             }
 
-            lastKnownTorchState = postState ?: desiredState
-            if (postState != null && postState != desiredState) {
-                "ERROR: Flashlight command failed to verify target state (${if (desiredState) "ON" else "OFF"})."
-            } else {
-                "SUCCESS: Flashlight turned ${if (desiredState) "ON" else "OFF"}."
+            when {
+                postState == desiredState -> {
+                    lastKnownTorchState = desiredState
+                    "SUCCESS: Flashlight turned ${if (desiredState) "ON" else "OFF"} (verified)."
+                }
+                postState != null -> {
+                    lastKnownTorchState = postState
+                    "ERROR: Flashlight command failed to verify target state (${if (desiredState) "ON" else "OFF"}; actual=${if (postState == true) "ON" else "OFF"})."
+                }
+                else -> {
+                    "ERROR: Flashlight command hardware ko bheji gayi, lekin TorchCallback se state verify nahi ho payi."
+                }
             }
         } catch (e: android.hardware.camera2.CameraAccessException) {
-            "ERROR: Flashlight camera access failed (in use or unavailable): ${e.message}"
+            val busyTag = if (e.reason == android.hardware.camera2.CameraAccessException.CAMERA_IN_USE ||
+                e.reason == android.hardware.camera2.CameraAccessException.MAX_CAMERAS_IN_USE
+            ) "camera_in_use " else ""
+            "ERROR: Flashlight camera access failed (${busyTag}in use or unavailable): ${e.message}"
         } catch (se: SecurityException) {
             "PERMISSION_DENIED: Flashlight access blocked: ${se.message}"
         } catch (e: Exception) {
             "ERROR: Flashlight failed: ${e.message}"
         } finally {
             runCatching { cameraManager.unregisterTorchCallback(callback) }
+            runCatching { handlerThread.quitSafely() }
         }
     }
 
-    fun performAccessibilityAction(actionType: String, targetText: String? = null): String {
-        val service = RafelAccessibilityService.instance
-            ?: return "Accessibility Service is OFF. Turn ON 'Rafel Automation' in Android Accessibility Settings."
+    fun performAccessibilityAction(
+        actionType: String,
+        targetText: String? = null,
+        elementNumber: Int? = null
+    ): String {
+        val norm = actionType.lowercase().trim()
+        if (norm in setOf("hide_numbers", "numbers_off", "clear_numbers")) {
+            return RafelAccessibilityService.hideScreenNumbers()
+        }
 
-        return when (actionType.lowercase().trim()) {
+        val service = RafelAccessibilityService.instance
+            ?: return "ACCESSIBILITY_OFF: Accessibility Service is OFF. Turn ON 'Rafel Automation' in Android Accessibility Settings."
+
+        return when (norm) {
             "click" -> {
-                if (targetText.isNullOrBlank()) return "Missing target text to click."
+                if (targetText.isNullOrBlank()) return "ERROR: Missing target text to click."
                 val success = RafelAccessibilityService.clickTextOnScreen(targetText)
-                if (success) "Clicked '$targetText' on screen." else "Could not find '$targetText' on current screen."
+                if (success) "SUCCESS: Clicked '$targetText' on screen." else "FAILED: Could not find '$targetText' on current screen."
+            }
+            "show_numbers", "numbers_on", "index_screen" -> RafelAccessibilityService.showScreenNumbers()
+            "tap_number", "click_number" -> {
+                val parsedNum = elementNumber ?: targetText?.trim()?.toIntOrNull()
+                if (parsedNum == null || parsedNum <= 0) {
+                    return "ERROR: Valid screen element number batayein (jaise 1, 2, 3)."
+                }
+                val textPayload = if (elementNumber != null && !targetText.isNullOrBlank() && targetText.trim().toIntOrNull() == null) {
+                    targetText.trim()
+                } else {
+                    null
+                }
+                RafelAccessibilityService.tapElementByNumber(parsedNum, textPayload)
+            }
+            "type_text", "input_text" -> {
+                val text = targetText?.trim().orEmpty()
+                if (text.isBlank()) return "ERROR: Type karne ke liye text batayein."
+                RafelAccessibilityService.typeTextOnScreenWithField(text, elementNumber)
             }
             "back" -> {
                 val success = service.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
-                if (success) "Navigated back." else "Failed to navigate back."
+                if (success) "SUCCESS: Navigated back." else "FAILED: Failed to navigate back."
             }
             "home" -> {
                 val success = service.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME)
-                if (success) "Navigated to home screen." else "Failed to navigate home."
+                if (success) "SUCCESS: Navigated to home screen." else "FAILED: Failed to navigate home."
             }
             "recents" -> {
                 val success = service.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_RECENTS)
-                if (success) "Opened recent apps." else "Failed to open recent apps."
+                if (success) "SUCCESS: Opened recent apps." else "FAILED: Failed to open recent apps."
             }
             "notifications" -> {
                 val success = service.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS)
-                if (success) "Opened notification drawer." else "Failed to open notifications."
+                if (success) "SUCCESS: Opened notification drawer." else "FAILED: Failed to open notifications."
             }
             "quick_settings" -> {
                 val success = service.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS)
-                if (success) "Opened quick settings." else "Failed to open quick settings."
+                if (success) "SUCCESS: Opened quick settings." else "FAILED: Failed to open quick settings."
             }
-            "scroll_up", "scroll_down" -> RafelAccessibilityService.performNavigationOrScroll(actionType)
-            else -> "Unknown accessibility action '$actionType'."
+            "scroll_up", "scroll_down", "scroll_left", "scroll_right", "swipe_left", "swipe_right" ->
+                RafelAccessibilityService.performNavigationOrScroll(norm)
+            else -> "ERROR: Unknown accessibility action '$actionType'."
         }
     }
 
@@ -1556,7 +1673,7 @@ class PhoneControlManager(private val context: Context) {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             if (startActivitySafe(context, gmailIntent)) {
-                "SUCCESS: Opened Gmail compose screen for $recipientEmail with subject '$subject'. Tap Send in Gmail to deliver."
+                "READY_TO_SEND: Opened Gmail compose screen for $recipientEmail with subject '$subject'. Tap Send in Gmail to deliver."
             } else {
                 val fallbackIntent = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:${Uri.encode(recipientEmail.trim())}")).apply {
                     putExtra(Intent.EXTRA_EMAIL, arrayOf(recipientEmail.trim()))
@@ -1565,13 +1682,13 @@ class PhoneControlManager(private val context: Context) {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 if (startActivitySafe(context, fallbackIntent)) {
-                    "SUCCESS: Opened email composer for $recipientEmail with subject '$subject'. Tap Send in your email app."
+                    "READY_TO_SEND: Opened email composer for $recipientEmail with subject '$subject'. Tap Send in your email app."
                 } else {
-                    "Unable to open email composer."
+                    "ERROR: Unable to open email composer."
                 }
             }
         } catch (e: Exception) {
-            "Unable to open email composer: ${e.message}"
+            "ERROR: Unable to open email composer: ${e.message}"
         }
     }
 
@@ -1607,7 +1724,7 @@ class PhoneControlManager(private val context: Context) {
         ) == PackageManager.PERMISSION_GRANTED
 
         if (!hasPhoneState) {
-            return "SIM_INFO: READ_PHONE_STATE permission not granted. Using default SIM."
+            return "NEEDS_PERMISSION: READ_PHONE_STATE permission nahi mili hai. SIM card details read karne ke liye Phone permission allow karein."
         }
 
         return try {
@@ -1657,12 +1774,28 @@ class PhoneControlManager(private val context: Context) {
                     "PARTIAL_SUCCESS: Brightness write returned mode=$modeOk, val=$valOk (readback=$verified)."
                 }
             } else {
-                openSystemSettings("display")
-                "NEEDS_PERMISSION: Modify System Settings permission missing. Opened Display settings to adjust brightness to $clamped%."
+                val openedWriteSettings = runCatching {
+                    val manageIntent = Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:${context.packageName}")).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivitySafe(context, manageIntent)
+                }.getOrDefault(false)
+                if (!openedWriteSettings) {
+                    openSystemSettings("display")
+                }
+                "NEEDS_PERMISSION: WRITE_SETTINGS (Modify System Settings) permission missing. Opened permission settings so brightness can be set to $clamped%."
             }
         } catch (se: SecurityException) {
-            openSystemSettings("display")
-            "NEEDS_PERMISSION: Modify System Settings permission required for brightness control."
+            val openedWriteSettings = runCatching {
+                val manageIntent = Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:${context.packageName}")).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivitySafe(context, manageIntent)
+            }.getOrDefault(false)
+            if (!openedWriteSettings) {
+                openSystemSettings("display")
+            }
+            "NEEDS_PERMISSION: WRITE_SETTINGS (Modify System Settings) permission required for brightness control."
         } catch (e: Exception) {
             openSystemSettings("display")
             "ERROR: Could not change brightness (${e.message}). Opened Display settings."
@@ -1677,7 +1810,7 @@ class PhoneControlManager(private val context: Context) {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             if (mediaIntent.resolveActivity(context.packageManager) != null && startActivitySafe(context, mediaIntent)) {
-                "Playing '$query'."
+                "PARTIAL_SUCCESS: Media app mein '$query' search/play command bhej diya hai."
             } else {
                 searchYouTube(query)
             }
@@ -1720,7 +1853,7 @@ class PhoneControlManager(private val context: Context) {
             }
             val timeStr = String.format(Locale.US, "%02d:%02d", hour, minute)
             val labelSuffix = if (!label.isNullOrBlank()) " for '${label.trim()}'" else ""
-            "SUCCESS: Alarm set for $timeStr$labelSuffix."
+            "PARTIAL_SUCCESS: Clock app mein $timeStr$labelSuffix ka alarm launch kar diya hai (Clock app mein save confirm karein)."
         } catch (e: android.content.ActivityNotFoundException) {
             "ERROR: No Clock app found on device to set alarm."
         } catch (e: Exception) {
@@ -1751,7 +1884,7 @@ class PhoneControlManager(private val context: Context) {
                 "$safeSeconds second(s)"
             }
             val labelSuffix = if (!label.isNullOrBlank()) " (${label.trim()})" else ""
-            "SUCCESS: Timer started for $durationLabel$labelSuffix."
+            "PARTIAL_SUCCESS: Clock app mein $durationLabel$labelSuffix ka timer launch kar diya hai (Clock app mein start confirm karein)."
         } catch (e: android.content.ActivityNotFoundException) {
             "ERROR: No Clock app found on device to set timer."
         } catch (e: Exception) {
@@ -1935,8 +2068,16 @@ class PhoneControlManager(private val context: Context) {
                             "ERROR: Could not verify auto-rotate change."
                         }
                     } else {
-                        openSystemSettings("display")
-                        "NEEDS_PERMISSION: Modify System Settings permission not granted. Opened Display settings to change Auto-rotate."
+                        val openedWriteSettings = runCatching {
+                            val manageIntent = Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:${context.packageName}")).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            startActivitySafe(context, manageIntent)
+                        }.getOrDefault(false)
+                        if (!openedWriteSettings) {
+                            openSystemSettings("display")
+                        }
+                        "NEEDS_PERMISSION: WRITE_SETTINGS (Modify System Settings) permission not granted. Opened permission settings to change Auto-rotate."
                     }
                 } catch (e: Exception) {
                     openSystemSettings("display")
@@ -1964,16 +2105,25 @@ class PhoneControlManager(private val context: Context) {
             ?: return "ERROR: Audio service unavailable."
 
         return try {
+            val wasMusicActive = audioManager.isMusicActive
             val downEvent = KeyEvent(KeyEvent.ACTION_DOWN, keyCode)
             val upEvent = KeyEvent(KeyEvent.ACTION_UP, keyCode)
             audioManager.dispatchMediaKeyEvent(downEvent)
             audioManager.dispatchMediaKeyEvent(upEvent)
+            val afterMusicActive = audioManager.isMusicActive
             when (norm) {
-                "pause" -> "SUCCESS: Paused media playback."
-                "play", "resume" -> "SUCCESS: Resumed media playback."
+                "pause", "stop" -> {
+                    if (wasMusicActive && afterMusicActive) {
+                        "PARTIAL_SUCCESS: Dispatched $norm media key, lekin active audio playback abhi bhi chal raha hai."
+                    } else if (wasMusicActive) {
+                        "SUCCESS: Paused/stopped active media playback (verified)."
+                    } else {
+                        "SUCCESS: Dispatched '$norm' media control command to player."
+                    }
+                }
+                "play", "resume" -> "SUCCESS: Dispatched resume/play media control command."
                 "next", "skip", "forward" -> "SUCCESS: Skipped to next track."
                 "previous", "prev", "back" -> "SUCCESS: Returned to previous track."
-                "stop" -> "SUCCESS: Stopped media playback."
                 else -> "SUCCESS: Media command '$norm' dispatched."
             }
         } catch (e: Exception) {
